@@ -379,7 +379,8 @@
             if (r > 16)
                 h = Math.round(r)
         }
-        document.body.style.setProperty('--lc-header-btn-h', h + 'px')
+        if (document.body.style.getPropertyValue('--lc-header-btn-h') !== h + 'px')
+            document.body.style.setProperty('--lc-header-btn-h', h + 'px')
     }
 
     let headerShareOn = false
@@ -681,7 +682,8 @@
         if (!pagerNode)
             return
         const pages = Number(pagerNode.dataset.pages) || totalPages()
-        pagerNode.dataset.current = String(page)
+        if (pagerNode.dataset.current !== String(page))
+            pagerNode.dataset.current = String(page)
         const current = page - 1
         const middle = pagerNode.querySelector('#lc-paging-middle')
         if (middle)
