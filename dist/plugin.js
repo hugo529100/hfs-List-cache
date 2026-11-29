@@ -52,7 +52,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 6.2
+exports.version = 6.3
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"

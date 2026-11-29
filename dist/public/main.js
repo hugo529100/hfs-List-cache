@@ -563,25 +563,67 @@
         })
     }
 
-    function syncDirtyBreathing(node) {
-        if (!node)
+    // 「髒污」呼吸效果：優先用 CSS 動畫（#lc-stats.lc-dirty-flash 上的
+    // lc-dirty-breathe）。原本是每 60ms 寫一次 style.opacity（約 16 次/秒），
+    // 讓頁面永遠不會真正閒置，也一直被算成 style 變動。
+    //
+    // 但主題（例如 Orange-theme 的 orange-low-perf）會用
+    // `body.orange-low-perf * { animation: none !important }` 全域停用
+    // CSS 動畫；那種情況下改用 Web Animations API 補上同樣的呼吸效果
+    // （不寫 DOM、不觸發樣式重算，也不受 animation 屬性的 !important 影響）。
+    let dirtyAnim = null
+    let dirtyAnimMode = ''   // '' 未判定 / 'css' / 'waapi'
+
+    function stopDirtyAnim() {
+        if (!dirtyAnim)
             return
-        if (!info || !info.dirty) {
+        try { dirtyAnim.cancel() } catch (e) { /* ignore */ }
+        dirtyAnim = null
+    }
+
+    function cssAnimationSuppressed(node) {
+        try {
+            return getComputedStyle(node).animationName === 'none'
+        } catch (e) {
+            return false
+        }
+    }
+
+    function syncDirtyBreathing(node) {
+        if (dirtyBreathTimer) {
             clearInterval(dirtyBreathTimer)
             dirtyBreathTimer = 0
+        }
+        if (!node)
+            return
+        // 收掉舊版留下的 inline opacity
+        if (node.style && node.style.opacity)
             node.style.opacity = ''
+
+        const dirty = Boolean(info && info.dirty)
+        if (!dirty) {
+            dirtyAnimMode = ''
+            stopDirtyAnim()
             return
         }
-        if (dirtyBreathTimer)
+        if (!dirtyAnimMode)
+            dirtyAnimMode = cssAnimationSuppressed(node) ? 'waapi' : 'css'
+        if (dirtyAnimMode !== 'waapi')
             return
-        const started = Date.now()
-        dirtyBreathTimer = setInterval(() => {
-            const el = document.getElementById('lc-stats')
-            if (!el || !info || !info.dirty)
+        if (dirtyAnim || typeof node.animate !== 'function')
+            return
+        try {
+            if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                node.style.opacity = '0.7'
                 return
-            const phase = (Date.now() - started) / 2600 * Math.PI * 2
-            el.style.opacity = (0.42 + 0.58 * (0.5 + 0.5 * Math.sin(phase))).toFixed(3)
-        }, 60)
+            }
+            dirtyAnim = node.animate(
+                [{ opacity: 0.42 }, { opacity: 1 }, { opacity: 0.42 }],
+                { duration: 2600, iterations: Infinity, easing: 'ease-in-out' }
+            )
+        } catch (e) {
+            dirtyAnim = null
+        }
     }
 
     function ensureSticker() {
@@ -604,7 +646,8 @@
         syncDirtyBreathing(node)
         if (node.textContent !== text)
             node.textContent = text
-        node.title = 'Double-click or double-tap to force a rebuild of the frozen listing'
+        const stickyTitle = 'Double-click or double-tap to force a rebuild of the frozen listing'
+        if (node.title !== stickyTitle) node.title = stickyTitle
         bindStickerDoubleClick(node)
         syncHeaderHeight()
         requestAnimationFrame(syncHeaderShare)
@@ -612,6 +655,8 @@
     }
 
     function removeSticker() {
+        stopDirtyAnim()
+        dirtyAnimMode = ''
         const node = document.getElementById('lc-stats')
         if (node)
             node.remove()

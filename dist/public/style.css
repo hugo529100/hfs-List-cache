@@ -211,9 +211,27 @@ body.lc-frozen #lc-stats {
     z-index: 2;
 }
 
+/* 「髒污」呼吸提示：純 CSS 動畫（原本由 JS 每 60ms 寫 opacity）。
+   參數與原 JS 一致：最低 0.42、最高 1.0、週期 2.6 秒；
+   合成器可單獨處理 opacity，不再觸發樣式重算或 DOM 變動。 */
+@keyframes lc-dirty-breathe {
+    0%, 100% { opacity: 0.42; }
+    50%      { opacity: 1; }
+}
+
 body.lc-frozen #lc-stats.lc-dirty-flash {
     color: var(--text);
     font-weight: 600;
+    animation: lc-dirty-breathe 2.6s ease-in-out infinite;
+    will-change: opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    body.lc-frozen #lc-stats.lc-dirty-flash {
+        animation: none;
+        opacity: 0.7;
+        will-change: auto;
+    }
 }
 
 body.lc-frozen.lc-header-share header {
