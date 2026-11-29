@@ -212,7 +212,7 @@ body.lc-frozen #lc-stats {
 }
 
 body.lc-frozen #lc-stats.lc-dirty-flash {
-    color: #ff9900;
+    color: var(--text);
     font-weight: 600;
 }
 
