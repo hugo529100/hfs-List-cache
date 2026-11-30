@@ -14,6 +14,39 @@
  * folder. The frozen record lives in its own #lc-stats element instead.
  */
 
+/* Keep every top menu button on the same two-column geometry so the labels
+ * start on one horizontal line instead of shifting with icon/text widths. */
+#menu-bar > button {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: left;
+    white-space: nowrap;
+    gap: 0 !important;
+    padding-left: 12px !important;
+    padding-right: 12px !important;
+}
+
+#menu-bar > button > span:first-child,
+#menu-bar > button > img:first-child {
+    flex: 0 0 26px !important;
+    width: 26px !important;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    margin-right: 6px !important;
+}
+
+#menu-bar > button > .label,
+#menu-bar > button > .btn-label,
+#menu-bar > button > .sync-label,
+#menu-bar > button > label {
+    flex: 1 1 auto;
+    display: inline-block;
+    margin-left: 0 !important;
+    text-align: left;
+}
+
 body.lc-frozen #paging {
     display: none !important;
 }
