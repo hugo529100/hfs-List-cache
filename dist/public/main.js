@@ -592,18 +592,6 @@
     }
     addFolderMenuRebuild()
 
-    if (window.HFS && typeof HFS.onEvent === 'function') {
-        HFS.onEvent('paste', ({ to }, extra) => {
-            if (!info || !info.frozen)
-                return
-            if (canonUri(to) !== canonUri(currentUri))
-                return
-            try { extra?.preventDefault?.() }
-            catch (e) { /* ignore */ }
-            frozenPasteBlockedToast()
-        })
-    }
-
     async function stopFrolistForCurrent(targetUri) {
         const uri = targetUri || currentUri || pageUri
         if (!uri)
@@ -2315,18 +2303,26 @@
         catch (e) { /* older HFS */ }
     }
 
-    function frozenPasteBlockedToast() {
-        frozenMutationBlockedToast('Paste into a frozen folder is disabled. Run Unfreeze List first.')
+    function parseRequestBody(body) {
+        if (typeof body !== 'string')
+            return null
+        try { return JSON.parse(body) }
+        catch (e) { return null }
     }
 
     function requestDestination(body) {
-        if (typeof body !== 'string')
-            return ''
-        try {
-            const obj = JSON.parse(body)
-            return String(obj && (obj.uri_to || obj.to) || '')
-        }
-        catch (e) { return '' }
+        const obj = parseRequestBody(body)
+        return String(obj && (obj.uri_to || obj.to) || '')
+    }
+
+    function requestSources(body) {
+        const obj = parseRequestBody(body)
+        const raw = obj && (obj.uri_from || obj.from)
+        if (Array.isArray(raw))
+            return raw.map(String)
+        if (typeof raw === 'string' && raw)
+            return [raw]
+        return []
     }
 
     function isFrozenMutationRequest(url, method, body) {
@@ -2334,21 +2330,22 @@
             return false
         if (/\/~\/api\/delete(?:$|[?#])/i.test(url))
             return true
-        if (/\/~\/api\/move_files(?:$|[?#])/i.test(url))
+        if (/\/~\/api\/move_files(?:$|[?#])/i.test(url)) {
+            // Moving a file INTO the frozen folder is a paste; allow it.
+            // Moving files OUT of the frozen folder is still a cut/move.
+            if (canonUri(requestDestination(body)) === canonUri(currentUri)) {
+                const sources = requestSources(body)
+                if (sources.length
+                    && !sources.some(src => canonUri(src) === canonUri(currentUri)))
+                    return false
+            }
             return true
-        if (/\/~\/api\/(?:paste|_clipSync_paste)(?:$|[?#])/i.test(url))
-            return canonUri(requestDestination(body)) === canonUri(currentUri)
-        if (/\/~\/api\/copy_files(?:$|[?#])/i.test(url))
-            return canonUri(requestDestination(body)) === canonUri(currentUri)
+        }
         if ((method === 'DELETE' || method === 'POST')
             && !/\/~\/api\//.test(url)
             && isInFrozenFolder(url, currentUri))
             return true
         return false
-    }
-
-    function isFrozenPasteRequest(url) {
-        return /\/~\/api\/(?:paste|_clipSync_paste|copy_files)(?:$|[?#])/i.test(url)
     }
 
     function frozenMutationResponse(message) {
@@ -2387,14 +2384,8 @@
                 const init = args[1] || {}
                 const method = String(init.method || (args[0] && args[0].method) || 'GET').toUpperCase()
                 if (url && isFrozenMutationRequest(url, method, init.body)) {
-                    const paste = isFrozenPasteRequest(url)
-                    if (paste)
-                        frozenPasteBlockedToast()
-                    else
-                        frozenMutationBlockedToast()
-                    const blocked = frozenMutationResponse(paste
-                        ? 'frozen-list is read-only for paste'
-                        : 'frozen-list is read-only for delete/move')
+                    frozenMutationBlockedToast()
+                    const blocked = frozenMutationResponse('frozen-list is read-only for delete/move')
                     if (blocked && typeof blocked.then === 'function')
                         return blocked
                     return Promise.resolve(blocked)
