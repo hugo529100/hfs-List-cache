@@ -1,4 +1,4 @@
-// List-cache 9.5
+// List-cache 9.9
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -52,7 +52,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 9.5
+exports.version = 9.9
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"
@@ -1479,48 +1479,39 @@ exports.init = async api => {
 
     const activeBuilds = new Set()
 
-    function internalListing(uri, cookie) {
-        return new Promise(resolve => {
-            let done = false
-            const finish = () => {
-                if (done)
-                    return
-                done = true
-                resolve()
-            }
+    async function buildFromDisk(uri, account) {
+        const source = sourceDirFor(uri)
+        if (!source)
+            throw new Error('no source directory')
+        const dirents = await fsp.readdir(source, { withFileTypes: true })
+        const list = []
+        for (const dirent of dirents) {
+            let st
             try {
-                const http = api.require('http')
-                const https = api.require('https')
-                const httpsPort = Number(api.getHfsConfig('https_port'))
-                const useHttps = Number.isFinite(httpsPort) && httpsPort > 0
-                const port = useHttps
-                    ? httpsPort
-                    : Math.max(1, Number(api.getHfsConfig('port')) || 80)
-                const mod = useHttps ? https : http
-                const req = mod.request({
-                    host: '127.0.0.1',
-                    port,
-                    method: 'GET',
-                    path: '/~/api/get_file_list?uri=' + encodeURIComponent(uri),
-                    headers: {
-                        accept: 'text/event-stream',
-                        ...(cookie ? { cookie } : {})
-                    },
-                    rejectUnauthorized: false
-                }, res => {
-                    res.on('data', () => {})
-                    res.on('end', finish)
-                    res.on('error', finish)
-                    res.resume()
+                st = await fsp.stat(path.join(source, dirent.name))
+            }
+            catch (e) { continue }
+            if (dirent.isDirectory()) {
+                list.push({
+                    n: dirent.name + '/',
+                    c: st.birthtime.toISOString(),
+                    m: st.mtime.toISOString()
                 })
-                req.on('error', finish)
-                req.end()
             }
-            catch (e) {
-                dbg('internal listing failed', uri, String(e))
-                finish()
+            else if (dirent.isFile()) {
+                list.push({
+                    n: dirent.name,
+                    s: st.size,
+                    c: st.birthtime.toISOString(),
+                    m: st.mtime.toISOString()
+                })
             }
-        })
+        }
+        const rec = index.folders[uri]
+        const previous = rec && await readMeta(rec.dir)
+        const props = previous && previous.accounts
+            && previous.accounts[account] && previous.accounts[account].props
+        await considerSave(uri, account, list, props || {})
     }
 
     async function lc_build_now(params, ctx) {
@@ -1532,16 +1523,21 @@ exports.init = async api => {
         if (activeBuilds.has(uri))
             return { ok: true, started: true, already: true }
         activeBuilds.add(uri)
+        const account = userOf(ctx)
         await clearStopped(uri)
         await markForced(uri)
         await markInvalid(uri)
-        const cookie = String((ctx && ctx.req && ctx.req.headers && ctx.req.headers.cookie) || '')
-        api.setTimeout(() => {
-            internalListing(uri, cookie)
-                .catch(() => {})
-                .finally(() => activeBuilds.delete(uri))
-        }, 0)
-        return { ok: true, started: true }
+        try {
+            await buildFromDisk(uri, account)
+            return { ok: true, started: true, built: true }
+        }
+        catch (e) {
+            dbg('backend build failed', uri, String(e))
+            return { error: 'build failed' }
+        }
+        finally {
+            activeBuilds.delete(uri)
+        }
     }
 
     async function lc_force_build(params, ctx) {

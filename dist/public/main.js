@@ -583,7 +583,7 @@
                         forceRebuildFrozen(targetUri)
                     }
                 }
-            const at = menu.findIndex(item => item && item.id === 'reload')
+            const at = menu.findIndex(item => item && item.id === 'list')
             if (at >= 0)
                 menu.splice(at, 0, action)
             else
@@ -644,6 +644,7 @@
         const parent = currentUri || pageUri
         const isCurrent = canonUri(uri) === canonUri(parent)
         if (!isCurrent) {
+            notify('Freezing list…')
             try {
                 const res = await lcCall('lc_build_now', { uri })
                 if (!res || res.error) {
@@ -655,7 +656,13 @@
                 notify('Could not start freezing this folder')
                 return
             }
-            notify('Freezing list…')
+            try {
+                sessionStorage.setItem('lc-pending-freeze', JSON.stringify({
+                    uri,
+                    at: Date.now()
+                }))
+            }
+            catch (e) { /* watcher still handles the current page */ }
             const started = Date.now()
             const timer = setInterval(async () => {
                 let meta = null
@@ -689,6 +696,7 @@
         }
         const forcedBuild = !info
         const previous = info ? info.updatedAt : null
+        notify(forcedBuild ? 'Building frozen list…' : 'Rebuilding frozen list…')
         try {
             const res = await lcCall('lc_build_now', { uri })
             if (!res || res.error) {
@@ -706,7 +714,6 @@
             info.dirty = true
         if (info)
             ensureSticker()
-        notify(forcedBuild ? 'Building frozen list…' : 'Rebuilding frozen list…')
         const started = Date.now()
         const timer = setInterval(async () => {
             if (canonUri(currentUri || pageUri) !== canonUri(uri)) {
@@ -1650,8 +1657,53 @@
         activate(p)
     }
 
-    const firstBuildHinted = new Set()
     const buildWatchTimers = new Map()
+    let pendingFreezeTimer = 0
+
+    function pendingFreezeFor(uri) {
+        try {
+            const p = JSON.parse(sessionStorage.getItem('lc-pending-freeze') || 'null')
+            if (!p || !p.uri || Date.now() - Number(p.at || 0) > 2 * 60_000)
+                return null
+            return canonUri(p.uri) === canonUri(uri) ? p : null
+        }
+        catch (e) { return null }
+    }
+
+    function clearPendingFreeze(uri) {
+        try {
+            const p = JSON.parse(sessionStorage.getItem('lc-pending-freeze') || 'null')
+            if (!uri || (p && canonUri(p.uri) === canonUri(uri)))
+                sessionStorage.removeItem('lc-pending-freeze')
+        }
+        catch (e) { /* ignore */ }
+    }
+
+    function watchPendingTarget(uri, my) {
+        if (pendingFreezeTimer)
+            return
+        const started = Date.now()
+        pendingFreezeTimer = setInterval(async () => {
+            if (my !== seq || canonUri(currentUri || pageUri) !== canonUri(uri)) {
+                clearInterval(pendingFreezeTimer)
+                pendingFreezeTimer = 0
+                return
+            }
+            let meta = null
+            try { meta = await HFS.customRestCall('lc_meta', { uri }) }
+            catch (e) { /* keep waiting */ }
+            if (meta && meta.frozen) {
+                clearInterval(pendingFreezeTimer)
+                pendingFreezeTimer = 0
+                clearPendingFreeze(uri)
+                location.reload()
+            }
+            else if (Date.now() - started > 2 * 60_000) {
+                clearInterval(pendingFreezeTimer)
+                pendingFreezeTimer = 0
+            }
+        }, 1000)
+    }
 
     function watchBuildThenReload(uri, my) {
         if (buildWatchTimers.has(uri))
@@ -1679,20 +1731,16 @@
         buildWatchTimers.set(uri, timer)
     }
 
-    function showFirstBuildHint(uri) {
-        if (firstBuildHinted.has(uri))
-            return
-        firstBuildHinted.add(uri)
-        notify('First visit: building the frozen list. The next visit will open instantly.')
-    }
-
     // A folder with no frozen copy may be building on the server. Poll until the
     // server-side build finishes, then reload; a page refresh cannot abort it.
     function maybeHintFirstBuild(res, uri, my) {
         if (my !== seq || !res || res.frozen)
             return
-        if (res.building) {
-            showFirstBuildHint(uri)
+        if (pendingFreezeFor(uri)) {
+            watchPendingTarget(uri, my)
+            return
+        }
+        if (res.building && res.large) {
             watchBuildThenReload(uri, my)
             return
         }
@@ -1702,10 +1750,12 @@
             lcCall('lc_meta', { uri }).then(next => {
                 if (my !== seq || !next || next.frozen)
                     return
-                if (next.building) {
-                    showFirstBuildHint(uri)
-                    watchBuildThenReload(uri, my)
+                if (pendingFreezeFor(uri)) {
+                    watchPendingTarget(uri, my)
+                    return
                 }
+                if (next.building && next.large)
+                    watchBuildThenReload(uri, my)
             }).catch(() => { /* offline */ })
         }, 1500)
     }
@@ -1729,6 +1779,7 @@
                 maybeHintFirstBuild(res, uri, my)
                 return
             }
+            clearPendingFreeze(uri)
             if (!res.localSort && !(Number(res.pages) > 1))
                 return
             pending = { uri, info: res, deleted: res.deleted, my }
