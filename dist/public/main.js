@@ -124,7 +124,6 @@
     const dirtyNotified = new Set()
     let dirtyBreathTimer = 0
     let localFileShowOpen = false
-    const frozenFileShowWarned = new Set()
     let localListArray = null // last state.list array written by the local pager
     let localListWrite = false
     const lcAllCache = new Map() // page-session snapshot: lc_all never changes until refresh
@@ -646,7 +645,7 @@
         const isCurrent = canonUri(uri) === canonUri(parent)
         if (!isCurrent) {
             try {
-                const res = await lcCall('lc_force_build', { uri })
+                const res = await lcCall('lc_build_now', { uri })
                 if (!res || res.error) {
                     notify('Could not start freezing this folder')
                     return
@@ -657,26 +656,6 @@
                 return
             }
             notify('Freezing list…')
-            // Trigger HFS's own listing request for the target folder in the
-            // background, so its List-cache middleware captures the full copy
-            // without navigating away from the current folder.
-            try {
-                const listingUrl = '/~/api/get_file_list?uri=' + encodeURIComponent(uri)
-                fetch(listingUrl, {
-                    headers: { accept: 'text/event-stream' },
-                    credentials: 'same-origin'
-                }).then(async res => {
-                    if (!res || !res.body)
-                        return
-                    const reader = res.body.getReader()
-                    while (true) {
-                        const chunk = await reader.read()
-                        if (chunk.done)
-                            break
-                    }
-                }).catch(() => {})
-            }
-            catch (e) { /* polling below still reports failure */ }
             const started = Date.now()
             const timer = setInterval(async () => {
                 let meta = null
@@ -711,14 +690,14 @@
         const forcedBuild = !info
         const previous = info ? info.updatedAt : null
         try {
-            const res = await lcCall(forcedBuild ? 'lc_force_build' : 'lc_invalidate', { uri })
+            const res = await lcCall('lc_build_now', { uri })
             if (!res || res.error) {
-                notify(forcedBuild ? 'Could not start the Freeze List build' : 'Could not start the frozen-list rebuild')
+                notify('Could not start the Freeze List build')
                 return
             }
         }
         catch (e) {
-            notify(forcedBuild ? 'Could not start the Freeze List build' : 'Could not start the frozen-list rebuild')
+            notify('Could not start the Freeze List build')
             return
         }
         lcAllCache.delete(sessionKey(uri))
@@ -728,8 +707,6 @@
         if (info)
             ensureSticker()
         notify(forcedBuild ? 'Building frozen list…' : 'Rebuilding frozen list…')
-        try { HFS.reloadList() }
-        catch (e) { /* next listing request will rebuild */ }
         const started = Date.now()
         const timer = setInterval(async () => {
             if (canonUri(currentUri || pageUri) !== canonUri(uri)) {
@@ -1674,6 +1651,33 @@
     }
 
     const firstBuildHinted = new Set()
+    const buildWatchTimers = new Map()
+
+    function watchBuildThenReload(uri, my) {
+        if (buildWatchTimers.has(uri))
+            return
+        const started = Date.now()
+        const timer = setInterval(async () => {
+            if (my !== seq || canonUri(currentUri || pageUri) !== canonUri(uri)) {
+                clearInterval(timer)
+                buildWatchTimers.delete(uri)
+                return
+            }
+            let next = null
+            try { next = await HFS.customRestCall('lc_meta', { uri }) }
+            catch (e) { /* keep waiting */ }
+            if (next && next.frozen) {
+                clearInterval(timer)
+                buildWatchTimers.delete(uri)
+                location.reload()
+            }
+            else if (Date.now() - started > 120000) {
+                clearInterval(timer)
+                buildWatchTimers.delete(uri)
+            }
+        }, 1500)
+        buildWatchTimers.set(uri, timer)
+    }
 
     function showFirstBuildHint(uri) {
         if (firstBuildHinted.has(uri))
@@ -1682,14 +1686,14 @@
         notify('First visit: building the frozen list. The next visit will open instantly.')
     }
 
-    // A folder with no frozen copy is being learned by the next plain listing. Use the
-    // lc_meta response already in hand, plus at most one short retry (the capture may start
-    // just after that response). Never poll continuously.
+    // A folder with no frozen copy may be building on the server. Poll until the
+    // server-side build finishes, then reload; a page refresh cannot abort it.
     function maybeHintFirstBuild(res, uri, my) {
         if (my !== seq || !res || res.frozen)
             return
-        if (res.building && res.large) {
+        if (res.building) {
             showFirstBuildHint(uri)
+            watchBuildThenReload(uri, my)
             return
         }
         setTimeout(() => {
@@ -1698,8 +1702,10 @@
             lcCall('lc_meta', { uri }).then(next => {
                 if (my !== seq || !next || next.frozen)
                     return
-                if (next.building && next.large)
+                if (next.building) {
                     showFirstBuildHint(uri)
+                    watchBuildThenReload(uri, my)
+                }
             }).catch(() => { /* offline */ })
         }, 1500)
     }
@@ -2520,15 +2526,6 @@
             try { state.page_size = Number(info.pageSize) || pageSize() }
             catch (e) { /* ignore */ }
             setLocalList([...localOrderForCurrentSort()])
-            if (info.frozen && !frozenFileShowWarned.has(currentUri)) {
-                frozenFileShowWarned.add(currentUri)
-                setTimeout(() => {
-                    try {
-                        HFS.toast?.('File delete/move is disabled in a frozen list. Run Unfreeze List first.', 'warning')
-                    }
-                    catch (e) { /* older HFS */ }
-                }, 250)
-            }
         }
         else {
             renderLocalPage(activePage)

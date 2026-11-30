@@ -1,4 +1,4 @@
-// List-cache 9.0
+// List-cache 9.5
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -52,7 +52,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 9.0
+exports.version = 9.5
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"
@@ -1339,7 +1339,7 @@ exports.init = async api => {
             const progress = captureProgress.get(key)
             return {
                 frozen: false,
-                building: building.has(key),
+                building: building.has(key) || isInvalid(uri),
                 large: Boolean(progress && progress.large)
             }
         }
@@ -1348,7 +1348,7 @@ exports.init = async api => {
             const account = userOf(ctx)
             return {
                 frozen: false,
-                building: building.has(uri + '|' + account),
+                building: true,
                 large: false
             }
         }
@@ -1356,7 +1356,7 @@ exports.init = async api => {
             const account = userOf(ctx)
             return {
                 frozen: false,
-                building: building.has(uri + '|' + account),
+                building: building.has(uri + '|' + account) || isInvalid(uri),
                 large: false
             }
         }
@@ -1477,6 +1477,73 @@ exports.init = async api => {
         return { ok: true, dirty: true, at: new Date().toISOString() }
     }
 
+    const activeBuilds = new Set()
+
+    function internalListing(uri, cookie) {
+        return new Promise(resolve => {
+            let done = false
+            const finish = () => {
+                if (done)
+                    return
+                done = true
+                resolve()
+            }
+            try {
+                const http = api.require('http')
+                const https = api.require('https')
+                const httpsPort = Number(api.getHfsConfig('https_port'))
+                const useHttps = Number.isFinite(httpsPort) && httpsPort > 0
+                const port = useHttps
+                    ? httpsPort
+                    : Math.max(1, Number(api.getHfsConfig('port')) || 80)
+                const mod = useHttps ? https : http
+                const req = mod.request({
+                    host: '127.0.0.1',
+                    port,
+                    method: 'GET',
+                    path: '/~/api/get_file_list?uri=' + encodeURIComponent(uri),
+                    headers: {
+                        accept: 'text/event-stream',
+                        ...(cookie ? { cookie } : {})
+                    },
+                    rejectUnauthorized: false
+                }, res => {
+                    res.on('data', () => {})
+                    res.on('end', finish)
+                    res.on('error', finish)
+                    res.resume()
+                })
+                req.on('error', finish)
+                req.end()
+            }
+            catch (e) {
+                dbg('internal listing failed', uri, String(e))
+                finish()
+            }
+        })
+    }
+
+    async function lc_build_now(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        if (!uri || uri === '/')
+            return { error: 'unsupported uri' }
+        if (activeBuilds.has(uri))
+            return { ok: true, started: true, already: true }
+        activeBuilds.add(uri)
+        await clearStopped(uri)
+        await markForced(uri)
+        await markInvalid(uri)
+        const cookie = String((ctx && ctx.req && ctx.req.headers && ctx.req.headers.cookie) || '')
+        api.setTimeout(() => {
+            internalListing(uri, cookie)
+                .catch(() => {})
+                .finally(() => activeBuilds.delete(uri))
+        }, 0)
+        return { ok: true, started: true }
+    }
+
     async function lc_force_build(params, ctx) {
         if (!ready)
             return { error: 'not ready' }
@@ -1485,6 +1552,7 @@ exports.init = async api => {
             return { error: 'unsupported uri' }
         await clearStopped(uri)
         await markForced(uri)
+        await markInvalid(uri)
         return { ok: true, forced: true }
     }
 
@@ -1549,6 +1617,8 @@ exports.init = async api => {
         if (!meta || !meta.accounts || !meta.accounts[account])
             return { error: 'forbidden' }
         await markStopped(uri)
+        // Unfreezing discards the old snapshot: the next Freeze List must rebuild.
+        await markInvalid(uri)
         return { ok: true, stopped: true }
     }
 
@@ -1566,7 +1636,7 @@ exports.init = async api => {
         return { ok: true, stopped: false }
     }
 
-    return { middleware, customRest: { lc_meta, lc_page, lc_all, lc_frozen_folders, lc_comment, lc_dirty, lc_force_build, lc_mark_deleted, lc_clear_deleted, lc_invalidate, lc_stop, lc_start } }
+    return { middleware, customRest: { lc_meta, lc_page, lc_all, lc_frozen_folders, lc_comment, lc_dirty, lc_build_now, lc_force_build, lc_mark_deleted, lc_clear_deleted, lc_invalidate, lc_stop, lc_start } }
 }
 
 
