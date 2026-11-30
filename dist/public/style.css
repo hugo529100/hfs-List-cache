@@ -240,7 +240,7 @@ body.lc-frozen #lc-stats {
     color: var(--bg);
     opacity: .55;
     font-family: "Segoe UI Symbol", "Segoe UI", sans-serif;
-    font-size: calc(var(--lc-icon-w, 100px) * 1.2);
+    font-size: calc(var(--lc-icon-w, 100px) * .8);
     line-height: 1;
     font-weight: 400;
     white-space: nowrap;
