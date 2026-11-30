@@ -211,6 +211,51 @@ body.lc-frozen #lc-stats {
     z-index: 2;
 }
 
+/* Deleted/cut entries stay in the frozen list but are dimmed until a rebuild. */
+/* Use the requested text snowflake icon for every Frolist menu action. */
+#menu-entry-lc-frolist .font-icon::before,
+#menu-entry-lc-stop .font-icon::before,
+#menu-entry-lc-start .font-icon::before,
+#menu-entry-lc-rebuild .font-icon::before {
+    content: "\FE0E\2744";
+    font-family: "Segoe UI Symbol", "Segoe UI", sans-serif;
+    font-weight: 400;
+}
+
+.lc-frozen-icon {
+    position: relative;
+    overflow: hidden;
+}
+
+.lc-frozen-icon::after {
+    content: "\FE0E\2744";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    bottom: auto;
+    transform: translate(-50%, -50%);
+    display: block;
+    z-index: 2;
+    pointer-events: none;
+    color: var(--bg);
+    opacity: .55;
+    font-family: "Segoe UI Symbol", "Segoe UI", sans-serif;
+    font-size: calc(var(--lc-icon-w, 100px) * 1.2);
+    line-height: 1;
+    font-weight: 400;
+    white-space: nowrap;
+}
+
+body.lc-frozen ul.dir > li.lc-deleted-entry {
+    opacity: .2 !important;
+    filter: grayscale(.15);
+    transition: opacity .2s ease;
+}
+
+.vjs-playlist-item.is-deleted {
+    opacity: .2 !important;
+}
+
 /* 「髒污」呼吸提示：純 CSS 動畫（原本由 JS 每 60ms 寫 opacity）。
    參數與原 JS 一致：最低 0.42、最高 1.0、週期 2.6 秒；
    合成器可單獨處理 opacity，不再觸發樣式重算或 DOM 變動。 */

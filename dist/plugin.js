@@ -1,4 +1,4 @@
-// List-cache 6.1
+// List-cache 8.7
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -52,7 +52,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 6.3
+exports.version = 8.7
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"
@@ -61,10 +61,10 @@ exports.frontend_css = 'style.css'
 exports.config = {
     minEntries: {
         type: 'number',
-        defaultValue: 200,
+        defaultValue: 800,
         min: 1,
         label: "Freeze folders with more entries than",
-        helperText: "Every frozen folder uses the same complete-list mode"
+        helperText: "Every frozen folder uses the same complete-list mode; smaller folders can be frozen manually from the folder menu"
     },
     rebuildAfterDays: {
         type: 'number',
@@ -128,7 +128,7 @@ exports.init = async api => {
         return Number.isFinite(n) && n > 0 ? n : fallback
     }
     // every message goes through the "debug" switch of the plugin settings
-    const threshold = () => Math.max(1, positive(cfg('minEntries'), 200))
+    const threshold = () => Math.max(1, positive(cfg('minEntries'), 800))
     const maxAge = () => positive(cfg('rebuildAfterDays'), 31) * DAY
 
     // page size is a server setting (config.yaml page_size), read again on every restart
@@ -145,7 +145,7 @@ exports.init = async api => {
         if (!Number.isFinite(ts))
             return true
         // the threshold moved above this folder: it should no longer be frozen
-        if (Number(meta.count) <= threshold())
+        if (Number(meta.count) <= threshold() && !meta.forced)
             return true
         // a file operation explicitly marked this listing as stale
         if (isInvalid(meta.uri))
@@ -227,6 +227,81 @@ exports.init = async api => {
         JSON.stringify({ uri, at: new Date().toISOString() }, null, 2)))
     const clearDirty = uri => fsp.rm(dirtyFileFor(uri), { force: true }).catch(() => {})
 
+    // Per-folder persistent tombstones: a deleted/cut entry stays in the frozen
+    // listing, but every browser paints it at reduced opacity until a rebuild.
+    const DELETED_DIR = path.join(storageDir, 'deleted')
+    const deletedFileFor = uri => path.join(DELETED_DIR, hash(uri) + '.json')
+    const readDeleted = async uri => {
+        try {
+            const rec = JSON.parse(await fsp.readFile(deletedFileFor(uri), 'utf8'))
+            if (!rec || rec.uri !== uri || !Array.isArray(rec.names))
+                return []
+            return rec.names.filter(name => typeof name === 'string' && name)
+        }
+        catch { return [] }
+    }
+    const markDeletedNames = (uri, names) => queueIo(async () => {
+        const next = new Set(await readDeleted(uri))
+        for (const name of names || []) {
+            if (typeof name === 'string' && name)
+                next.add(name)
+        }
+        if (!next.size)
+            return fsp.rm(deletedFileFor(uri), { force: true }).catch(() => {})
+        await writeFileAtomic(deletedFileFor(uri), JSON.stringify({
+            uri,
+            names: [...next],
+            at: new Date().toISOString()
+        }, null, 2))
+    })
+    const clearDeletedNames = (uri, names) => queueIo(async () => {
+        const remove = new Set((names || []).filter(name => typeof name === 'string' && name))
+        const next = (await readDeleted(uri)).filter(name => !remove.has(name))
+        if (!next.length)
+            return fsp.rm(deletedFileFor(uri), { force: true }).catch(() => {})
+        await writeFileAtomic(deletedFileFor(uri), JSON.stringify({
+            uri,
+            names: next,
+            at: new Date().toISOString()
+        }, null, 2))
+    })
+    const clearDeleted = uri => fsp.rm(deletedFileFor(uri), { force: true }).catch(() => {})
+
+    // Per-folder manual force: allow freezing a folder below minEntries, only
+    // when explicitly requested from Folder menu > Frolist Rebuild.
+    const FORCED_DIR = path.join(storageDir, 'forced')
+    const forcedFileFor = uri => path.join(FORCED_DIR, hash(uri) + '.json')
+    const isForced = uri => {
+        try {
+            const rec = JSON.parse(fs.readFileSync(forcedFileFor(uri), 'utf8'))
+            return rec && rec.uri === uri && Date.now() - Date.parse(rec.at) < 10 * 60_000
+        }
+        catch { return false }
+    }
+    const markForced = uri => queueIo(() => writeFileAtomic(forcedFileFor(uri),
+        JSON.stringify({ uri, at: new Date().toISOString() }, null, 2)))
+    const clearForced = uri => fsp.rm(forcedFileFor(uri), { force: true }).catch(() => {})
+
+    // Per-folder temporary "Stop Frolist": persisted until Rebuild Frolist.
+    const STOPPED_DIR = path.join(storageDir, 'stopped')
+    const stoppedFileFor = uri => path.join(STOPPED_DIR, hash(uri) + '.json')
+    const stoppedNow = new Set()
+    const isStopped = uri => {
+        if (stoppedNow.has(uri))
+            return true
+        try { return fs.existsSync(stoppedFileFor(uri)) }
+        catch { return false }
+    }
+    const markStopped = uri => {
+        stoppedNow.add(uri)
+        return queueIo(() => writeFileAtomic(stoppedFileFor(uri),
+            JSON.stringify({ uri, at: new Date().toISOString() }, null, 2)))
+    }
+    const clearStopped = uri => {
+        stoppedNow.delete(uri)
+        return fsp.rm(stoppedFileFor(uri), { force: true }).catch(() => {})
+    }
+
     function dirFor(uri) {
         const slug = uri.replace(/^\/+/, '')
             .replace(/[^A-Za-z0-9._-]+/g, '_')
@@ -246,8 +321,15 @@ exports.init = async api => {
         catch { /* nothing to clean */ }
         try { await fsp.rm(DIRTY_DIR, { recursive: true, force: true }) }
         catch { /* nothing to clean */ }
+        try { await fsp.rm(STOPPED_DIR, { recursive: true, force: true }) }
+        catch { /* nothing to clean */ }
+        try { await fsp.rm(DELETED_DIR, { recursive: true, force: true }) }
+        catch { /* nothing to clean */ }
+        try { await fsp.rm(FORCED_DIR, { recursive: true, force: true }) }
+        catch { /* nothing to clean */ }
         index = { format: FORMAT, folders: {} }
         metaCache.clear()
+        stoppedNow.clear()
         await writeFileAtomic(INDEX_FILE, JSON.stringify(index, null, 2))
     }
 
@@ -846,7 +928,8 @@ exports.init = async api => {
             return
         }
         const rec = index.folders[uri]
-        if (clean.length <= threshold()) {
+        const forced = isForced(uri) || Boolean(rec && rec.forced)
+        if (clean.length <= threshold() && !forced) {
             // Do not delete the existing frozen copy just because one capture
             // looked small (permissions, a search page, or a transient error).
             if (rec)
@@ -900,6 +983,7 @@ exports.init = async api => {
             alphabet: alphabetIndex(clean, perPage),
             sort: prefs,
             hideSignature: hideSignature(),
+            forced: forced || undefined,
             accounts
         }
         await writeFileAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
@@ -913,6 +997,8 @@ exports.init = async api => {
         await saveIndex()
         await clearInvalid(uri)
         await clearDirty(uri)
+        await clearDeleted(uri)
+        await clearForced(uri)
         log('frozen', uri, clean.length, 'in', chunks.length, 'pages ->', dir)
         api.setTimeout(() => cleanupOldGens(dir).catch(() => {}), 60_000)
     }
@@ -922,6 +1008,8 @@ exports.init = async api => {
     }
 
     function startCapture(ctx, uri, account) {
+        if (isStopped(uri))
+            return
         const key = uri + '|' + account
         building.add(key)
         captureProgress.set(key, { count: 0, large: false })
@@ -1148,6 +1236,8 @@ exports.init = async api => {
             if (!searchReq && !isPlainListing(params)) // filters, sorting requests go to HFS as usual
                 return
             const uri = normalizeUri(params.uri)
+            if (isStopped(uri))
+                return
             const account = userOf(ctx)
             const sse = ctx.get('accept') === 'text/event-stream'
             const rec = index.folders[uri]
@@ -1201,10 +1291,42 @@ exports.init = async api => {
 
     // ---- API used by the page bar --------------------------------------------------------
 
+    async function frozenChildFolders(uri) {
+        const out = []
+        for (const [childUri, rec] of Object.entries(index.folders)) {
+            if (!childUri.startsWith(uri))
+                continue
+            const rest = childUri.slice(uri.length)
+            if (!rest.endsWith('/') || rest.slice(0, -1).includes('/'))
+                continue
+            if (isStopped(childUri))
+                continue
+            const meta = await readMeta(rec.dir)
+            if (!meta)
+                continue
+            if (Number(meta.count) > threshold() || meta.forced) {
+                let name = rest.slice(0, -1)
+                try { name = decodeURIComponent(name) }
+                catch { /* keep encoded */ }
+                out.push(name + '/')
+            }
+        }
+        return out
+    }
+
+    async function lc_frozen_folders(params, ctx) {
+        if (!ready)
+            return { folders: [] }
+        const uri = normalizeUri(params && params.uri)
+        return { folders: await frozenChildFolders(uri) }
+    }
+
     async function lc_meta(params, ctx) {
         if (!ready)
             return { frozen: false }
         const uri = normalizeUri(params && params.uri)
+        if (isStopped(uri))
+            return { frozen: false, stopped: true }
         const rec = index.folders[uri]
         const meta = rec && await readMeta(rec.dir)
         if (!meta) {
@@ -1230,7 +1352,7 @@ exports.init = async api => {
                 large: false
             }
         }
-        if (Number(meta.count) <= threshold()) {
+        if (Number(meta.count) <= threshold() && !meta.forced) {
             const account = userOf(ctx)
             return {
                 frozen: false,
@@ -1242,6 +1364,7 @@ exports.init = async api => {
             frozen: true,
             count: meta.count,
             pageSize: meta.pageSize,
+            forced: !!(meta.forced || isForced(uri)),
             bytes: meta.bytes || 0,
             pages: meta.chunks.length,
             updatedAt: meta.updatedAt,
@@ -1249,6 +1372,7 @@ exports.init = async api => {
             alphabet: meta.alphabet || {},
             localSort: true,
             dirty: await isDirty(uri, updated),
+            deleted: await readDeleted(uri),
             sort: meta.sort || { invert: false, numeric: false, foldersFirst: true }
         }
     }
@@ -1257,6 +1381,8 @@ exports.init = async api => {
         if (!ready)
             return { error: 'not ready' }
         const uri = normalizeUri(params && params.uri)
+        if (isStopped(uri))
+            return { error: 'stopped' }
         const rec = index.folders[uri]
         const meta = rec && await readMeta(rec.dir)
         if (!meta)
@@ -1286,6 +1412,8 @@ exports.init = async api => {
         if (!ready)
             return { error: 'not ready' }
         const uri = normalizeUri(params && params.uri)
+        if (isStopped(uri))
+            return { error: 'stopped' }
         const rec = index.folders[uri]
         const meta = rec && await readMeta(rec.dir)
         if (!meta)
@@ -1349,6 +1477,52 @@ exports.init = async api => {
         return { ok: true, dirty: true, at: new Date().toISOString() }
     }
 
+    async function lc_force_build(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        if (!uri || uri === '/')
+            return { error: 'unsupported uri' }
+        await clearStopped(uri)
+        await markForced(uri)
+        return { ok: true, forced: true }
+    }
+
+    async function lc_mark_deleted(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        const rec = index.folders[uri]
+        const meta = rec && await readMeta(rec.dir)
+        const account = userOf(ctx)
+        if (!meta || !meta.accounts || !meta.accounts[account])
+            return { error: 'forbidden' }
+        const names = Array.isArray(params && params.names)
+            ? params.names.filter(name => typeof name === 'string' && name)
+            : []
+        if (!names.length)
+            return { error: 'no names' }
+        await markDeletedNames(uri, names)
+        await markDirty(uri)
+        return { ok: true, deleted: await readDeleted(uri) }
+    }
+
+    async function lc_clear_deleted(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        const rec = index.folders[uri]
+        const meta = rec && await readMeta(rec.dir)
+        const account = userOf(ctx)
+        if (!meta || !meta.accounts || !meta.accounts[account])
+            return { error: 'forbidden' }
+        const names = Array.isArray(params && params.names)
+            ? params.names.filter(name => typeof name === 'string' && name)
+            : []
+        await clearDeletedNames(uri, names)
+        return { ok: true, deleted: await readDeleted(uri) }
+    }
+
     async function lc_invalidate(params, ctx) {
         if (!ready)
             return { error: 'not ready' }
@@ -1358,11 +1532,41 @@ exports.init = async api => {
         const account = userOf(ctx)
         if (!meta || !meta.accounts || !meta.accounts[account])
             return { error: 'forbidden' }
+        // Rebuild is also how a previously stopped folder is reactivated.
+        await clearStopped(uri)
         await markInvalid(uri)
         return { ok: true }
     }
 
-    return { middleware, customRest: { lc_meta, lc_page, lc_all, lc_comment, lc_dirty, lc_invalidate } }
+    // Temporarily bypass the frozen listing for one folder until Rebuild Frolist.
+    async function lc_stop(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        const rec = index.folders[uri]
+        const meta = rec && await readMeta(rec.dir)
+        const account = userOf(ctx)
+        if (!meta || !meta.accounts || !meta.accounts[account])
+            return { error: 'forbidden' }
+        await markStopped(uri)
+        return { ok: true, stopped: true }
+    }
+
+    // Switch the same folder back to its existing frozen listing.
+    async function lc_start(params, ctx) {
+        if (!ready)
+            return { error: 'not ready' }
+        const uri = normalizeUri(params && params.uri)
+        const rec = index.folders[uri]
+        const meta = rec && await readMeta(rec.dir)
+        const account = userOf(ctx)
+        if (!meta || !meta.accounts || !meta.accounts[account])
+            return { error: 'forbidden' }
+        await clearStopped(uri)
+        return { ok: true, stopped: false }
+    }
+
+    return { middleware, customRest: { lc_meta, lc_page, lc_all, lc_frozen_folders, lc_comment, lc_dirty, lc_force_build, lc_mark_deleted, lc_clear_deleted, lc_invalidate, lc_stop, lc_start } }
 }
 
 

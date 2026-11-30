@@ -30,13 +30,128 @@
     const NEAR_PX = 600
 
     let info = null
+    let pageUri = ''
+    let pageStopped = false
     let localEntries = null // complete frozen listing
+    const deletedByFolder = new Map() // uri -> Set(decoded full paths) for this page session
+    let frozenFolderSet = new Set()
+    let frozenFolderUri = ''
+    let frozenMarkSeq = 0
+    const frozenIconObservers = new WeakMap()
+
+    function syncFrozenIconSize(wrap) {
+        if (!wrap)
+            return
+        const rect = wrap.getBoundingClientRect()
+        if (rect.width > 0)
+            wrap.style.setProperty('--lc-icon-w', rect.width.toFixed(2) + 'px')
+        if (rect.height > 0)
+            wrap.style.setProperty('--lc-icon-h', rect.height.toFixed(2) + 'px')
+    }
+
+    function watchFrozenIconSize(wrap) {
+        if (typeof ResizeObserver !== 'function')
+            return
+        if (frozenIconObservers.has(wrap))
+            return
+        const ro = new ResizeObserver(() => syncFrozenIconSize(wrap))
+        ro.observe(wrap)
+        frozenIconObservers.set(wrap, ro)
+    }
+
+    function unwatchFrozenIconSize(wrap) {
+        const ro = frozenIconObservers.get(wrap)
+        if (ro) {
+            ro.disconnect()
+            frozenIconObservers.delete(wrap)
+        }
+        wrap.style.removeProperty('--lc-icon-h')
+        wrap.style.removeProperty('--lc-icon-w')
+    }
+
+    function paintFrozenFolderMarks() {
+        const set = frozenFolderSet
+        const base = sessionKey(frozenFolderUri || location.pathname)
+        for (const li of document.querySelectorAll('ul.dir > li.folder')) {
+            const a = li.querySelector('a[href]')
+            if (!a)
+                continue
+            const nameEl = a.querySelector('.entry-name')
+            // remove the old inline badge from earlier builds
+            const oldBadge = a.querySelector('.lc-frozen-badge')
+            if (oldBadge)
+                oldBadge.remove()
+            const icon = a.querySelector('.icon.font-icon.fa-folder')
+                || a.querySelector('.icon.font-icon')
+            const iconWrap = icon && icon.parentElement
+            if (!iconWrap || !nameEl)
+                continue
+            let path = ''
+            try { path = decodedPath(new URL(a.href, location.origin).pathname) }
+            catch (e) { continue }
+            const name = relativeEntryName(path, base)
+            const frozen = set.has(name)
+            iconWrap.classList.toggle('lc-frozen-icon', frozen)
+            if (frozen) {
+                syncFrozenIconSize(iconWrap)
+                watchFrozenIconSize(iconWrap)
+            }
+            else {
+                unwatchFrozenIconSize(iconWrap)
+            }
+        }
+    }
+
+    async function loadFrozenFolderMarks(uri) {
+        const key = sessionKey(uri)
+        const my = ++frozenMarkSeq
+        frozenFolderUri = key
+        try {
+            const res = await lcCall('lc_frozen_folders', { uri: key })
+            if (my !== frozenMarkSeq)
+                return
+            if (sessionKey(location.pathname) !== key
+                && sessionKey(decodedPath(location.pathname)) !== key)
+                return
+            frozenFolderSet = new Set(Array.isArray(res && res.folders) ? res.folders : [])
+            paintFrozenFolderMarks()
+            setTimeout(paintFrozenFolderMarks, 250)
+            setTimeout(paintFrozenFolderMarks, 900)
+        }
+        catch (e) { /* markers are an enhancement */ }
+    }
     let dirtyToastTimer = 0
+    const dirtyNotified = new Set()
     let dirtyBreathTimer = 0
     let localFileShowOpen = false
+    const frozenFileShowWarned = new Set()
     let localListArray = null // last state.list array written by the local pager
     let localListWrite = false
     const lcAllCache = new Map() // page-session snapshot: lc_all never changes until refresh
+    const nativeHfsCall = HFS.customRestCall.bind(HFS)
+    function lcCall(name, params, ...rest) {
+        if (name === 'lc_meta' && params && typeof params.uri === 'string') {
+            const key = sessionKey(params.uri)
+            if (lcMetaCache.has(key))
+                return Promise.resolve(lcMetaCache.get(key))
+            return nativeHfsCall(name, params, ...rest).then(res => {
+                if (res && !res.error && res.frozen)
+                    lcMetaCache.set(key, res)
+                return res
+            })
+        }
+        if (name === 'lc_all' && params && typeof params.uri === 'string') {
+            const key = sessionKey(params.uri)
+            if (lcAllCache.has(key))
+                return Promise.resolve(lcAllCache.get(key))
+            return nativeHfsCall(name, params, ...rest).then(res => {
+                if (res && !res.error && Array.isArray(res.entries))
+                    lcAllCache.set(key, res)
+                return res
+            })
+        }
+        return nativeHfsCall(name, params, ...rest)
+    }
     const lcMetaCache = new Map() // page-session metadata: keeps Musicplayer+ on the frozen path
 
     function sameEntryList(a, b) {
@@ -270,6 +385,10 @@
         catch (e) { return String(value) }
     }
 
+    function canonUri(value) {
+        return sessionKey(decodedPath(String(value || '')))
+    }
+
     function sessionBase() {
         return sessionKey(currentUri)
     }
@@ -329,7 +448,6 @@
         }
         info.count = ordered.length
         info.pages = Math.max(1, Math.ceil(ordered.length / (Number(info.pageSize) || pageSize())))
-        buildPager()
         if (scroll)
             window.scrollTo({ top: 0 })
     }
@@ -366,7 +484,7 @@
         const crossYear = !isNaN(from.getTime()) && !isNaN(to.getTime())
             && from.getFullYear() !== to.getFullYear()
         if (info.dirty)
-            return 'Changes detected - Folder menu > Rebuild Frolist or double click'
+            return 'Changes detected - Unfreeze List, then Freeze List (or double click)'
         const mode = 'Frozen list mode'
         return `${mode} | FRO:${fmtDate(info.updatedAt, crossYear)} / EXP:${fmtDate(info.expires, crossYear)} | ${fmt(info.count)} items / size: ${fmtSize(info.bytes)}`
     }
@@ -436,62 +554,173 @@
         if (!window.HFS || typeof HFS.onEvent !== 'function')
             return
         HFS.onEvent('fileMenu', ({ entry, menu }) => {
-            if (!info || !entry || !entry.isFolder || !Array.isArray(menu))
+            if (!entry || !entry.isFolder || !Array.isArray(menu))
                 return
-            if (menu.some(item => item && item.id === 'lc-rebuild'))
+            if (menu.some(item => item && /^lc-(?:frolist|rebuild|stop|start)$/.test(item.id || '')))
                 return
-            const item = {
-                id: 'lc-rebuild',
-                icon: 'reload',
-                label: 'Rebuild Frolist',
-                onClick() {
-                    forceRebuildFrozen()
+            const targetUri = String(entry.uri || '').endsWith('/')
+                ? String(entry.uri || '')
+                : String(entry.uri || '') + '/'
+            if (!targetUri || targetUri === '/')
+                return
+            const cur = currentUri || pageUri
+            const isCurrent = canonUri(targetUri) === canonUri(cur)
+            const childName = isCurrent ? '' : relativeEntryName(targetUri, cur)
+            const frozen = isCurrent ? !!(info && info.frozen) : frozenFolderSet.has(childName)
+            const action = frozen
+                ? {
+                    id: 'lc-frolist',
+                    icon: 'stop',
+                    label: 'Unfreeze List',
+                    onClick() {
+                        stopFrolistForCurrent(targetUri)
+                    }
                 }
-            }
+                : {
+                    id: 'lc-frolist',
+                    icon: 'reload',
+                    label: 'Freeze List',
+                    onClick() {
+                        forceRebuildFrozen(targetUri)
+                    }
+                }
             const at = menu.findIndex(item => item && item.id === 'reload')
             if (at >= 0)
-                menu.splice(at, 0, item)
+                menu.splice(at, 0, action)
             else
-                menu.push(item)
+                menu.push(action)
         })
     }
     addFolderMenuRebuild()
 
-    async function forceRebuildFrozen() {
-        if (!info || !currentUri)
+    async function stopFrolistForCurrent(targetUri) {
+        const uri = targetUri || currentUri || pageUri
+        if (!uri)
             return
-        let ok = true
+        const parent = currentUri || pageUri
+        const isCurrent = canonUri(uri) === canonUri(parent)
         try {
-            if (HFS.dialogLib && HFS.dialogLib.confirmDialog)
-                ok = await HFS.dialogLib.confirmDialog('Rebuild frozen list',
-                    'Rebuild only "' + decodedPath(currentUri) + '"? Other frozen folders stay untouched.')
-        }
-        catch (e) { ok = false }
-        if (!ok)
-            return
-        const uri = currentUri
-        const previous = info.updatedAt
-        try {
-            const res = await HFS.customRestCall('lc_invalidate', { uri })
+            const res = await lcCall('lc_stop', { uri })
             if (!res || res.error) {
-                notify('Could not start the frozen-list rebuild')
+                notify('Could not unfreeze')
                 return
             }
         }
         catch (e) {
-            notify('Could not start the frozen-list rebuild')
+            notify('Could not unfreeze')
             return
         }
         lcAllCache.delete(sessionKey(uri))
         lcMetaCache.delete(sessionKey(uri))
-        info.dirty = true
-        ensureSticker()
-        notify('Rebuilding frozen list…')
+        if (isCurrent) {
+            notify('Unfrozen for this folder')
+            setTimeout(() => location.reload(), 180)
+            return
+        }
+        const childName = relativeEntryName(uri, parent)
+        frozenMarkSeq++
+        frozenFolderSet.delete(childName)
+        paintFrozenFolderMarks()
+        setTimeout(paintFrozenFolderMarks, 100)
+        setTimeout(paintFrozenFolderMarks, 500)
+        notify('Unfrozen: ' + decodedPath(uri))
+    }
+
+    async function forceRebuildFrozen(targetUri) {
+        const uri = targetUri || currentUri || pageUri
+        if (!uri)
+            return
+        const parent = currentUri || pageUri
+        const isCurrent = canonUri(uri) === canonUri(parent)
+        if (!isCurrent) {
+            try {
+                const res = await lcCall('lc_force_build', { uri })
+                if (!res || res.error) {
+                    notify('Could not start freezing this folder')
+                    return
+                }
+            }
+            catch (e) {
+                notify('Could not start freezing this folder')
+                return
+            }
+            notify('Freezing list…')
+            // Trigger HFS's own listing request for the target folder in the
+            // background, so its List-cache middleware captures the full copy
+            // without navigating away from the current folder.
+            try {
+                const listingUrl = '/~/api/get_file_list?uri=' + encodeURIComponent(uri)
+                fetch(listingUrl, {
+                    headers: { accept: 'text/event-stream' },
+                    credentials: 'same-origin'
+                }).then(async res => {
+                    if (!res || !res.body)
+                        return
+                    const reader = res.body.getReader()
+                    while (true) {
+                        const chunk = await reader.read()
+                        if (chunk.done)
+                            break
+                    }
+                }).catch(() => {})
+            }
+            catch (e) { /* polling below still reports failure */ }
+            const started = Date.now()
+            const timer = setInterval(async () => {
+                let meta = null
+                try {
+                    const res = await fetch('/~/api/_lc_meta', {
+                        method: 'POST',
+                        headers: {
+                            'content-type': 'application/json',
+                            'x-hfs-anti-csrf': '1'
+                        },
+                        body: JSON.stringify({ uri })
+                    })
+                    if (res.ok)
+                        meta = await res.json()
+                }
+                catch (e) { /* keep polling */ }
+                if (meta && meta.frozen) {
+                    clearInterval(timer)
+                    const childName = relativeEntryName(uri, parent)
+                    frozenFolderSet.add(childName)
+                    paintFrozenFolderMarks()
+                    loadFrozenFolderMarks(parent)
+                    notify('Frozen: ' + decodedPath(uri))
+                }
+                else if (Date.now() - started > 120000) {
+                    clearInterval(timer)
+                    notify('Freezing is taking longer than expected; open the folder later')
+                }
+            }, 1000)
+            return
+        }
+        const forcedBuild = !info
+        const previous = info ? info.updatedAt : null
+        try {
+            const res = await lcCall(forcedBuild ? 'lc_force_build' : 'lc_invalidate', { uri })
+            if (!res || res.error) {
+                notify(forcedBuild ? 'Could not start the Freeze List build' : 'Could not start the frozen-list rebuild')
+                return
+            }
+        }
+        catch (e) {
+            notify(forcedBuild ? 'Could not start the Freeze List build' : 'Could not start the frozen-list rebuild')
+            return
+        }
+        lcAllCache.delete(sessionKey(uri))
+        lcMetaCache.delete(sessionKey(uri))
+        if (info)
+            info.dirty = true
+        if (info)
+            ensureSticker()
+        notify(forcedBuild ? 'Building frozen list…' : 'Rebuilding frozen list…')
         try { HFS.reloadList() }
         catch (e) { /* next listing request will rebuild */ }
         const started = Date.now()
         const timer = setInterval(async () => {
-            if (!info || currentUri !== uri) {
+            if (canonUri(currentUri || pageUri) !== canonUri(uri)) {
                 clearInterval(timer)
                 return
             }
@@ -509,9 +738,10 @@
                     meta = await res.json()
             }
             catch (e) { /* keep polling */ }
-            if (meta && meta.frozen && meta.updatedAt && meta.updatedAt !== previous) {
+            if (meta && meta.frozen && meta.updatedAt
+                && (forcedBuild || meta.updatedAt !== previous)) {
                 clearInterval(timer)
-                notify('Frozen list rebuilt')
+                notify(forcedBuild ? 'Frozen list built' : 'Frozen list rebuilt')
                 setTimeout(() => location.reload(), 180)
             }
             else if (Date.now() - started > 120000) {
@@ -890,7 +1120,7 @@
             filterLoading = true
         }
         catch (e) { /* ignore */ }
-        try { res = await HFS.customRestCall('lc_all', { uri }) }
+        try { res = await lcCall('lc_all', { uri }) }
         catch (e) { /* offline */ }
         if (my === seq && epoch === loadEpoch) {
             filterLoading = false
@@ -964,7 +1194,7 @@
 
     async function fetchPageData(page, uri, my) {
         try {
-            const res = await HFS.customRestCall('lc_page', { uri, page })
+            const res = await lcCall('lc_page', { uri, page })
             if (my !== seq || !res || res.error || !Array.isArray(res.entries))
                 return null
             return res
@@ -1267,6 +1497,8 @@
         removePager()
         removeSticker()
         info = null
+        pageUri = ''
+        pageStopped = false
         localEntries = null
         localFileShowOpen = false
         clearLocalOrders()
@@ -1325,7 +1557,7 @@
         removePager()
         ensureSticker()
         let res = null
-        try { res = await HFS.customRestCall('lc_all', { uri: p.uri }) }
+        try { res = await lcCall('lc_all', { uri: p.uri }) }
         catch (e) { /* offline */ }
         if (p.my !== seq || !info)
             return
@@ -1343,10 +1575,20 @@
         scheduleRefresh()
         syncFilterMode()
         syncLocalFileShow()
+        paintDeletedRows()
+        setTimeout(paintDeletedRows, 250)
+        setTimeout(paintDeletedRows, 900)
         scheduleFullAssert(p.uri, 16)
     }
 
     async function activate(p) {
+        if (Array.isArray(p.deleted) && p.deleted.length) {
+            const set = deletedSetFor(p.uri)
+            for (const name of p.deleted) {
+                if (typeof name === 'string' && name)
+                    set.add(name)
+            }
+        }
         // Page-session pin: while this document stays open, keep the list it already has.
         // A background rebuild becomes visible only after a real page refresh.
         if (info && currentUri === p.uri && info.localSort && localEntries) {
@@ -1357,6 +1599,7 @@
             setTimeout(() => {
                 if (info && currentUri === p.uri && info.localSort && localEntries) {
                     renderLocalPage(activePage)
+                    paintDeletedRows()
                     scheduleFullAssert(p.uri, 8)
                 }
             }, 80)
@@ -1440,7 +1683,7 @@
         setTimeout(() => {
             if (my !== seq)
                 return
-            HFS.customRestCall('lc_meta', { uri }).then(next => {
+            lcCall('lc_meta', { uri }).then(next => {
                 if (my !== seq || !next || next.frozen)
                     return
                 if (next.building && next.large)
@@ -1454,20 +1697,23 @@
         const uri = typeof value === 'string' ? value : ''
         if (!uri.endsWith('/'))
             return
+        pageUri = uri
         const my = ++seq
         // A folder that was building during this page session must be checked
         // again on re-entry; a cached {frozen:false} would keep it native forever.
         lcMetaCache.delete(sessionKey(uri))
-        HFS.customRestCall('lc_meta', { uri }).then(res => {
+        loadFrozenFolderMarks(uri)
+        lcCall('lc_meta', { uri }).then(res => {
             if (my !== seq)
                 return
+            pageStopped = !!(res && res.stopped)
             if (!res || !res.frozen) {
                 maybeHintFirstBuild(res, uri, my)
                 return
             }
             if (!res.localSort && !(Number(res.pages) > 1))
                 return
-            pending = { uri, info: res, my }
+            pending = { uri, info: res, deleted: res.deleted, my }
             maybeActivate()
         }).catch(() => { /* offline */ })
     }
@@ -1481,38 +1727,6 @@
     }
 
     // ---- wiring --------------------------------------------------------------------------
-
-    // Install the page-session cache before the first onUri call, so the initial
-    // lc_meta/lc_all responses are pinned as well.
-    if (typeof HFS !== 'undefined' && typeof HFS.customRestCall === 'function' && !HFS.__lcSessionAll) {
-        const nativeCustomRest = HFS.customRestCall.bind(HFS)
-        HFS.customRestCall = function (name, params, ...rest) {
-            if (name === 'lc_meta' && params && typeof params.uri === 'string') {
-                const key = sessionKey(params.uri)
-                if (lcMetaCache.has(key))
-                    return Promise.resolve(lcMetaCache.get(key))
-                return nativeCustomRest(name, params, ...rest).then(res => {
-                    // Never pin a pre-build {frozen:false} response for the page
-                    // session; re-entering the folder must see the finished copy.
-                    if (res && !res.error && res.frozen)
-                        lcMetaCache.set(key, res)
-                    return res
-                })
-            }
-            if (name === 'lc_all' && params && typeof params.uri === 'string') {
-                const key = sessionKey(params.uri)
-                if (lcAllCache.has(key))
-                    return Promise.resolve(lcAllCache.get(key))
-                return nativeCustomRest(name, params, ...rest).then(res => {
-                    if (res && !res.error && Array.isArray(res.entries))
-                        lcAllCache.set(key, res)
-                    return res
-                })
-            }
-            return nativeCustomRest(name, params, ...rest)
-        }
-        HFS.__lcSessionAll = true
-    }
 
     // A plain HFS Reload should also recover a folder whose first visit was still
     // building. Clear the stale meta cache and re-check; don't disturb an active
@@ -1573,15 +1787,25 @@
     // HFS.reloadList() bypasses the normal activation path and can replace state.list
     // with a freshly fetched full listing. Restore the pinned page slice.
     HFS.watchState('list', () => {
-        if (!info || !info.localSort || !localEntries || localFileShowOpen)
+        if (!info || !info.localSort || !localEntries)
             return
+        if (fileShowIsVisible()) {
+            localFileShowOpen = true
+            return
+        }
+        // The flag can be stale if a file-show was hidden but not removed.
+        // Use the actual visibility and restore the complete frozen list.
+        localFileShowOpen = false
+        paintDeletedRows()
         if (localListWrite) {
             // HFS may assign its own list synchronously while our write flag is
             // still set. Re-check shortly instead of leaving the page on 50 rows.
             setTimeout(() => {
-                if (info && currentUri && localEntries && !localFileShowOpen
-                    && !filtering && !fileShowIsVisible() && !sameEntryList(state.list, localListArray))
+                if (info && currentUri && localEntries
+                    && !filtering && !fileShowIsVisible() && !sameEntryList(state.list, localListArray)) {
                     restoreLocalFull()
+                    paintDeletedRows()
+                }
             }, 50)
             return
         }
@@ -1590,6 +1814,7 @@
             return
         }
         renderLocalPage(activePage)
+        paintDeletedRows()
     })
 
     for (const k in forced)
@@ -1734,7 +1959,7 @@
         if (!info || currentUri !== atUri)
             return
         let res = null
-        try { res = await HFS.customRestCall('lc_comment', { uri }) }
+        try { res = await lcCall('lc_comment', { uri }) }
         catch (e) { /* comments may be stored in attributes instead */ }
         if (!info || currentUri !== atUri)
             return
@@ -1809,7 +2034,7 @@
         catch (e) { /* storage can be disabled */ }
         try {
             if (typeof HFS !== 'undefined' && typeof HFS.customRestCall === 'function')
-                HFS.customRestCall('lc_dirty', { uri: target }).catch(() => {})
+                lcCall('lc_dirty', { uri: target }).catch(() => {})
         }
         catch (e) { /* keep the local warning if the marker cannot be written */ }
         if (info && currentUri === target) {
@@ -1818,11 +2043,16 @@
         }
         if (!notify)
             return
+        if (currentUri && target !== currentUri)
+            return
+        if (dirtyNotified.has(target))
+            return
+        dirtyNotified.add(target)
         clearTimeout(dirtyToastTimer)
         dirtyToastTimer = setTimeout(() => {
             try {
                 if (typeof HFS.toast === 'function')
-                    HFS.toast('Change detected. Use Folder menu > Rebuild Frolist or double click to rebuild the listing.', 'success')
+                    HFS.toast('Change detected. Unfreeze List, then Freeze List (or double click) to update.', 'success')
             }
             catch (e) { /* never break the page */ }
         }, 350)
@@ -1863,41 +2093,99 @@
     // Session-only simulation: update the page/player snapshot without touching the
     // frozen backend. The header stays dirty and a manual double-click rebuild makes
     // the change permanent.
-    function removeSessionTargets(rawTargets) {
-        if (!info)
-            return false
+    function deletedSetFor(uri) {
+        const key = sessionKey(uri || currentUri)
+        let set = deletedByFolder.get(key)
+        if (!set) {
+            set = new Set()
+            deletedByFolder.set(key, set)
+        }
+        return set
+    }
+
+    function relativeEntryName(full, base) {
+        let path = decodedPath(full)
+        const root = decodedPath(sessionKey(base))
+        if (path.startsWith(root))
+            path = path.slice(root.length)
+        return path.replace(/^\/+/, '')
+    }
+
+    function paintDeletedRows() {
+        if (!info || !info.localSort)
+            return
+        const set = deletedSetFor(currentUri)
+        const base = sessionKey(currentUri)
+        for (const li of document.querySelectorAll('ul.dir > li')) {
+            const a = li.querySelector('a[href]')
+            if (!a)
+                continue
+            let path = ''
+            try { path = decodedPath(new URL(a.href, location.origin).pathname) }
+            catch (e) { continue }
+            const name = relativeEntryName(path, base)
+            const deleted = set.has(name)
+            li.classList.toggle('lc-deleted-entry', deleted)
+            if (deleted) {
+                if (!li.dataset.lcDeletedTitle)
+                    li.dataset.lcDeletedTitle = li.title || ''
+                li.title = 'Deleted — rebuild the frozen list to remove it'
+            }
+            else if (li.dataset.lcDeletedTitle !== undefined) {
+                li.title = li.dataset.lcDeletedTitle
+                delete li.dataset.lcDeletedTitle
+            }
+        }
+        for (const row of document.querySelectorAll('.vjs-playlist-item')) {
+            const name = row.getAttribute('title') || ''
+            const deleted = !!name && set.has(name)
+            row.classList.toggle('is-deleted', deleted)
+        }
+    }
+
+    // Deleting/cutting no longer mutates the frozen list. The row stays in place
+    // and is dimmed until the next explicit rebuild. The names are persisted in
+    // storage, so a refresh and other browsers show the same tombstones.
+    function markSessionDeleted(rawTargets) {
         const base = sessionBase()
         const targets = (rawTargets || []).map(targetPath).filter(Boolean)
         if (!targets.length)
             return false
-        let changed = false
-        const cached = lcAllCache.get(base)
-        if (cached && Array.isArray(cached.entries)) {
-            const before = cached.entries.length
-            cached.entries = cached.entries.filter(entry => {
-                const name = String(entry && entry.n || '')
-                const full = base + encodeURIComponent(name.replace(/\/$/, '')) + (name.endsWith('/') ? '/' : '')
-                return !pathIsTarget(full, targets)
-            })
-            if (cached.entries.length !== before) {
-                recalcCachedAll(cached)
-                changed = true
+        const set = deletedSetFor(currentUri)
+        const names = new Set()
+        for (const target of targets) {
+            const name = relativeEntryName(target, base)
+            if (name) {
+                set.add(name)
+                names.add(name)
             }
         }
-        if (localEntries) {
-            const fullUri = entry => entry.uri || (base + encodeURIComponent(String(entry.n || '').replace(/\/$/, '')) + (String(entry.n || '').endsWith('/') ? '/' : ''))
-            const before = localEntries.length
-            localEntries = localEntries.filter(entry => !(entry && pathIsTarget(fullUri(entry), targets)))
-            if (localEntries.length !== before) {
-                changed = true
-                clearLocalOrders()
-                info.count = localEntries.length
-                ensureSticker()
-                if (!localFileShowOpen)
-                    restoreLocalFull()
+        for (const entry of localEntries || []) {
+            if (!entry)
+                continue
+            const name = String(entry.n || '')
+            const full = entry.uri || (base + encodeURIComponent(name.replace(/\/$/, '')) + (name.endsWith('/') ? '/' : ''))
+            if (pathIsTarget(full, targets)) {
+                set.add(name)
+                names.add(name)
             }
         }
-        return changed
+        if (!names.size)
+            return false
+        paintDeletedRows()
+        scheduleRefresh()
+        try {
+            lcCall('lc_mark_deleted', {
+                uri: currentUri,
+                names: [...names]
+            }).catch(() => {})
+        }
+        catch (e) { /* page-session tombstone still works */ }
+        return true
+    }
+
+    function removeSessionTargets(rawTargets) {
+        return markSessionDeleted(rawTargets)
     }
 
     function addSessionEntry(name, isFolder) {
@@ -1913,6 +2201,14 @@
         const raw = { n, s: 0, m: now, c: now }
         try { localEntries.push(new HFS.DirEntry(n, raw)) }
         catch (e) { return false }
+        deletedSetFor(currentUri).delete(n)
+        try {
+            lcCall('lc_clear_deleted', {
+                uri: currentUri,
+                names: [n]
+            }).catch(() => {})
+        }
+        catch (e) { /* local session already updated */ }
         const cached = lcAllCache.get(sessionBase())
         if (cached && Array.isArray(cached.entries)) {
             cached.entries.push(raw)
@@ -1937,9 +2233,75 @@
         catch (e) { return String(url).startsWith(base) }
     }
 
+    let lastFrozenBlockToast = 0
+
+    function frozenMutationBlockedToast() {
+        const now = Date.now()
+        if (now - lastFrozenBlockToast < 700)
+            return
+        lastFrozenBlockToast = now
+        try {
+            HFS.toast?.('Delete and move are disabled while the list is frozen. Run Unfreeze List first.', 'warning')
+        }
+        catch (e) { /* older HFS */ }
+    }
+
+    function isFrozenMutationRequest(url, method, body) {
+        if (!info || !info.frozen)
+            return false
+        if (/\/~\/api\/(?:delete|move_files)(?:$|[?#])/i.test(url))
+            return true
+        if (/\/~\/api\/copy_files(?:$|[?#])/i.test(url))
+            return false
+        if ((method === 'DELETE' || method === 'POST')
+            && !/\/~\/api\//.test(url)
+            && isInFrozenFolder(url, currentUri))
+            return true
+        return false
+    }
+
+    function frozenMutationResponse() {
+        try {
+            return new Response(JSON.stringify({ error: 'frozen-list is read-only for delete/move' }), {
+                status: 403,
+                headers: { 'content-type': 'application/json' }
+            })
+        }
+        catch (e) {
+            return Promise.reject(new Error('frozen-list is read-only for delete/move'))
+        }
+    }
+
+    document.addEventListener('click', ev => {
+        if (!info || !info.frozen)
+            return
+        const target = ev.target
+        const item = target && target.closest && target.closest(
+            '#menu-entry-delete,#menu-entry-cut,#menu-entry-move,#menu-entry-trash')
+        if (!item)
+            return
+        ev.preventDefault()
+        ev.stopPropagation()
+        ev.stopImmediatePropagation()
+        frozenMutationBlockedToast()
+    }, true)
+
     if (typeof window.fetch === 'function') {
         const nativeFetch = window.fetch
         window.fetch = function (...args) {
+            try {
+                const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url
+                const init = args[1] || {}
+                const method = String(init.method || (args[0] && args[0].method) || 'GET').toUpperCase()
+                if (url && isFrozenMutationRequest(url, method, init.body)) {
+                    frozenMutationBlockedToast()
+                    const blocked = frozenMutationResponse()
+                    if (blocked && typeof blocked.then === 'function')
+                        return blocked
+                    return Promise.resolve(blocked)
+                }
+            }
+            catch (e) { /* never block unrelated requests */ }
             const promise = nativeFetch.apply(this, args)
             try {
                 const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url
@@ -1974,6 +2336,13 @@
                         else if (/\/delete(?:$|[?#])/.test(url) && body) {
                             const targets = []
                             if (body.uri) targets.push(body.uri)
+                            if (Array.isArray(body.uris)) targets.push(...body.uris)
+                            if (targets.length)
+                                removeSessionTargets(targets)
+                        }
+                        else if (/\/move_files(?:$|[?#])/.test(url) && body) {
+                            const targets = []
+                            if (Array.isArray(body.uri_from)) targets.push(...body.uri_from)
                             if (Array.isArray(body.uris)) targets.push(...body.uris)
                             if (targets.length)
                                 removeSessionTargets(targets)
@@ -2040,38 +2409,6 @@
         }
     }
 
-    // Pin lc_all for the lifetime of this document. Musicplayer+ and the local list
-    // therefore keep one stable snapshot while a background rebuild is running.
-    if (typeof HFS !== 'undefined' && typeof HFS.customRestCall === 'function' && !HFS.__lcSessionAll) {
-        const nativeCustomRest = HFS.customRestCall.bind(HFS)
-        HFS.customRestCall = function (name, params, ...rest) {
-            if (name === 'lc_meta' && params && typeof params.uri === 'string') {
-                const key = sessionKey(params.uri)
-                if (lcMetaCache.has(key))
-                    return Promise.resolve(lcMetaCache.get(key))
-                return nativeCustomRest(name, params, ...rest).then(res => {
-                    // Never pin a pre-build {frozen:false} response for the page
-                    // session; re-entering the folder must see the finished copy.
-                    if (res && !res.error && res.frozen)
-                        lcMetaCache.set(key, res)
-                    return res
-                })
-            }
-            if (name === 'lc_all' && params && typeof params.uri === 'string') {
-                const key = sessionKey(params.uri)
-                if (lcAllCache.has(key))
-                    return Promise.resolve(lcAllCache.get(key))
-                return nativeCustomRest(name, params, ...rest).then(res => {
-                    if (res && !res.error && Array.isArray(res.entries))
-                        lcAllCache.set(key, res)
-                    return res
-                })
-            }
-            return nativeCustomRest(name, params, ...rest)
-        }
-        HFS.__lcSessionAll = true
-    }
-
     // keep the sticker and page bar in place across HFS re-renders
     function scheduleRefresh() {
         if (refreshScheduled || !info)
@@ -2085,6 +2422,8 @@
             enhanceSearchDialog()
             syncHeaderHeight()
             syncHeaderShare()
+            paintDeletedRows()
+            paintFrozenFolderMarks()
             if (!filtering && !(info && info.localSort))
                 mountPager()
         }, 80)
@@ -2139,9 +2478,24 @@
             try { state.page_size = Number(info.pageSize) || pageSize() }
             catch (e) { /* ignore */ }
             setLocalList([...localOrderForCurrentSort()])
+            if (info.frozen && !frozenFileShowWarned.has(currentUri)) {
+                frozenFileShowWarned.add(currentUri)
+                setTimeout(() => {
+                    try {
+                        HFS.toast?.('File delete/move is disabled in a frozen list. Run Unfreeze List first.', 'warning')
+                    }
+                    catch (e) { /* older HFS */ }
+                }, 250)
+            }
         }
         else {
             renderLocalPage(activePage)
+            paintDeletedRows()
+            // HFS can apply its post-delete list a moment after the dialog is
+            // removed. Re-assert the complete frozen list and tombstones.
+            scheduleFullAssert(currentUri, 20)
+            setTimeout(paintDeletedRows, 250)
+            setTimeout(paintDeletedRows, 700)
         }
     }
     let fileShowSyncTimer = 0
