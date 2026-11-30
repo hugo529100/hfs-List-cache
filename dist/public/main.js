@@ -593,6 +593,18 @@
     }
     addFolderMenuRebuild()
 
+    if (window.HFS && typeof HFS.onEvent === 'function') {
+        HFS.onEvent('paste', ({ to }, extra) => {
+            if (!info || !info.frozen)
+                return
+            if (canonUri(to) !== canonUri(currentUri))
+                return
+            try { extra?.preventDefault?.() }
+            catch (e) { /* ignore */ }
+            frozenPasteBlockedToast()
+        })
+    }
+
     async function stopFrolistForCurrent(targetUri) {
         const uri = targetUri || currentUri || pageUri
         if (!uri)
@@ -2235,24 +2247,42 @@
 
     let lastFrozenBlockToast = 0
 
-    function frozenMutationBlockedToast() {
+    function frozenMutationBlockedToast(message) {
         const now = Date.now()
         if (now - lastFrozenBlockToast < 700)
             return
         lastFrozenBlockToast = now
         try {
-            HFS.toast?.('Delete and move are disabled while the list is frozen. Run Unfreeze List first.', 'warning')
+            HFS.toast?.(message || 'Delete and move are disabled while the list is frozen. Run Unfreeze List first.', 'warning')
         }
         catch (e) { /* older HFS */ }
+    }
+
+    function frozenPasteBlockedToast() {
+        frozenMutationBlockedToast('Paste into a frozen folder is disabled. Run Unfreeze List first.')
+    }
+
+    function requestDestination(body) {
+        if (typeof body !== 'string')
+            return ''
+        try {
+            const obj = JSON.parse(body)
+            return String(obj && (obj.uri_to || obj.to) || '')
+        }
+        catch (e) { return '' }
     }
 
     function isFrozenMutationRequest(url, method, body) {
         if (!info || !info.frozen)
             return false
-        if (/\/~\/api\/(?:delete|move_files)(?:$|[?#])/i.test(url))
+        if (/\/~\/api\/delete(?:$|[?#])/i.test(url))
             return true
+        if (/\/~\/api\/move_files(?:$|[?#])/i.test(url))
+            return true
+        if (/\/~\/api\/(?:paste|_clipSync_paste)(?:$|[?#])/i.test(url))
+            return canonUri(requestDestination(body)) === canonUri(currentUri)
         if (/\/~\/api\/copy_files(?:$|[?#])/i.test(url))
-            return false
+            return canonUri(requestDestination(body)) === canonUri(currentUri)
         if ((method === 'DELETE' || method === 'POST')
             && !/\/~\/api\//.test(url)
             && isInFrozenFolder(url, currentUri))
@@ -2260,15 +2290,21 @@
         return false
     }
 
-    function frozenMutationResponse() {
+    function isFrozenPasteRequest(url) {
+        return /\/~\/api\/(?:paste|_clipSync_paste|copy_files)(?:$|[?#])/i.test(url)
+    }
+
+    function frozenMutationResponse(message) {
         try {
-            return new Response(JSON.stringify({ error: 'frozen-list is read-only for delete/move' }), {
+            return new Response(JSON.stringify({
+                error: message || 'frozen-list is read-only for delete/move'
+            }), {
                 status: 403,
                 headers: { 'content-type': 'application/json' }
             })
         }
         catch (e) {
-            return Promise.reject(new Error('frozen-list is read-only for delete/move'))
+            return Promise.reject(new Error(message || 'frozen-list is read-only for delete/move'))
         }
     }
 
@@ -2294,8 +2330,14 @@
                 const init = args[1] || {}
                 const method = String(init.method || (args[0] && args[0].method) || 'GET').toUpperCase()
                 if (url && isFrozenMutationRequest(url, method, init.body)) {
-                    frozenMutationBlockedToast()
-                    const blocked = frozenMutationResponse()
+                    const paste = isFrozenPasteRequest(url)
+                    if (paste)
+                        frozenPasteBlockedToast()
+                    else
+                        frozenMutationBlockedToast()
+                    const blocked = frozenMutationResponse(paste
+                        ? 'frozen-list is read-only for paste'
+                        : 'frozen-list is read-only for delete/move')
                     if (blocked && typeof blocked.then === 'function')
                         return blocked
                     return Promise.resolve(blocked)
