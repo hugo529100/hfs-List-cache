@@ -228,19 +228,19 @@ body.lc-frozen #lc-stats {
 }
 
 .lc-frozen-icon::after {
-    content: "\FE0E\2744";
+    content: "\FE0E❖";
     position: absolute;
     left: 50%;
-    top: 50%;
+    top: 52%;
     bottom: auto;
     transform: translate(-50%, -50%);
     display: block;
     z-index: 2;
     pointer-events: none;
     color: var(--bg);
-    opacity: .15;
+    opacity: .35;
     font-family: "Segoe UI Symbol", "Segoe UI", sans-serif;
-    font-size: calc(var(--lc-icon-w, 100px) * .8);
+    font-size: calc(var(--lc-icon-w, 100px) * .3);
     line-height: 1;
     font-weight: 400;
     white-space: nowrap;
