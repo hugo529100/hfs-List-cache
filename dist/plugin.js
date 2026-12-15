@@ -1,4 +1,4 @@
-// List-cache 10.3
+// List-cache 10.5
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -52,7 +52,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 10.3
+exports.version = 10.5
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"
@@ -179,6 +179,10 @@ exports.init = async api => {
         let u = typeof uri === 'string' ? uri : '/'
         if (!u.startsWith('/'))
             u = '/' + u
+        // HFS 3.5 may hand the same folder as /A/B/ or /A/%E4%B8%AD/.
+        // Keep one canonical key so a restart cannot "lose" a frozen copy.
+        try { u = decodeURIComponent(u) }
+        catch { /* keep malformed escapes as-is */ }
         if (!u.endsWith('/'))
             u += '/'
         return u
@@ -359,6 +363,26 @@ exports.init = async api => {
         catch { /* none */ }
         if (old && old.format === FORMAT && old.folders && typeof old.folders === 'object') {
             index = old
+            // Migrate duplicate encoded/decoded keys produced by HFS 3.5.
+            const merged = {}
+            let changed = false
+            for (const [uri, rec] of Object.entries(index.folders)) {
+                if (!rec || typeof rec.dir !== 'string')
+                    continue
+                const canon = normalizeUri(uri)
+                const oldTs = Date.parse(rec.updatedAt) || 0
+                const prev = merged[canon]
+                const prevTs = prev ? Date.parse(prev.updatedAt) || 0 : -1
+                if (!prev || oldTs > prevTs) {
+                    rec.uri = canon
+                    merged[canon] = rec
+                }
+                if (canon !== uri)
+                    changed = true
+            }
+            index.folders = merged
+            if (changed)
+                await saveIndex()
             return
         }
         if (old && old.folders) {
@@ -393,14 +417,33 @@ exports.init = async api => {
         const previous = await readStoredPageSize()
         const current = serverPageSize(previous)
         if (previous !== current) {
-            await wipeLists()
-            log('page_size changed (' + previous + ' -> ' + current + '), frozen database cleared')
+            // A transient HFS page_size change used to delete every frozen copy
+            // at startup. Keep the snapshots; each meta stores its own pageSize.
+            log('page_size changed (' + previous + ' -> ' + current + '), keeping frozen copies')
         }
         currentPageSize = current
         await writeFileAtomic(SETTINGS_FILE, JSON.stringify({
             pageSize: current,
             at: new Date().toISOString()
         }, null, 2))
+    }
+
+    async function clearInterruptedInvalid() {
+        let files = []
+        try { files = await fsp.readdir(INVALID_DIR) }
+        catch { return }
+        let cleared = 0
+        for (const name of files) {
+            if (!name.endsWith('.json'))
+                continue
+            try {
+                await fsp.unlink(path.join(INVALID_DIR, name))
+                cleared++
+            }
+            catch { /* ignore */ }
+        }
+        if (cleared)
+            log('cleared', cleared, 'interrupted invalid markers; old frozen copies remain usable')
     }
 
     async function reconcileIndex() {
@@ -420,8 +463,79 @@ exports.init = async api => {
         }
     }
 
+    // HFS upgrades/restarts can leave folders.json incomplete while the actual
+    // frozen generations are still on disk. Rebuild the index from those metas.
+    async function recoverIndexFromMetas() {
+        let dirs = []
+        try { dirs = await fsp.readdir(LISTS_DIR, { withFileTypes: true }) }
+        catch { return }
+        let changed = 0
+        for (const dirent of dirs) {
+            if (!dirent.isDirectory())
+                continue
+            const dir = path.join(LISTS_DIR, dirent.name)
+            let raw
+            try { raw = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8')) }
+            catch { continue }
+            if (!raw || !raw.uri || !Array.isArray(raw.chunks))
+                continue
+            const uri = normalizeUri(raw.uri)
+            const prev = index.folders[uri]
+            const prevTs = prev ? Date.parse(prev.updatedAt) || 0 : -1
+            const ts = Date.parse(raw.updatedAt) || 0
+            if (!prev || ts > prevTs) {
+                index.folders[uri] = {
+                    uri,
+                    dir,
+                    count: Number(raw.count) || 0,
+                    updatedAt: raw.updatedAt
+                }
+                changed++
+            }
+        }
+        if (changed) {
+            await saveIndex()
+            log('recovered', changed, 'frozen index entries from storage metas')
+        }
+    }
+
+    async function migrateMarkerDir(sub) {
+        const dir = path.join(storageDir, sub)
+        let files = []
+        try { files = await fsp.readdir(dir) }
+        catch { return }
+        for (const name of files) {
+            if (!name.endsWith('.json'))
+                continue
+            const file = path.join(dir, name)
+            let obj
+            try { obj = JSON.parse(await fsp.readFile(file, 'utf8')) }
+            catch { continue }
+            if (!obj || !obj.uri)
+                continue
+            const canon = normalizeUri(obj.uri)
+            if (canon === obj.uri)
+                continue
+            obj.uri = canon
+            const target = path.join(dir, hash(canon) + '.json')
+            try {
+                await fsp.writeFile(target, JSON.stringify(obj, null, 2), 'utf8')
+                await fsp.unlink(file)
+            }
+            catch { /* keep the old marker if migration fails */ }
+        }
+    }
+
+    async function migrateMarkers() {
+        for (const sub of ['forced', 'dirty', 'stopped', 'deleted'])
+            await migrateMarkerDir(sub)
+    }
+
     await enforceVersion()
     await enforcePageSize()
+    await recoverIndexFromMetas()
+    await migrateMarkers()
+    await clearInterruptedInvalid()
     await reconcileIndex()
     ready = true
 
@@ -529,6 +643,60 @@ exports.init = async api => {
         return hash(JSON.stringify(hideRawConfig()))
     }
 
+    function cloudMusicsConfig() {
+        try { return (api.getHfsConfig('plugins_config') || {}).CloudMusics || {} }
+        catch { return {} }
+    }
+
+    function cloudMusicsBase() {
+        const raw = String(cloudMusicsConfig().library_path || '/CloudMusics').trim() || '/CloudMusics'
+        return '/' + raw.replace(/^\/+|\/+$/g, '')
+    }
+
+    function isCloudMusicsUri(uri) {
+        const base = cloudMusicsBase()
+        let decoded = String(uri || '')
+        try { decoded = decodeURIComponent(decoded) } catch {}
+        decoded = '/' + decoded.replace(/^\/+|\/+$/g, '')
+        return decoded === base || decoded.startsWith(base + '/')
+    }
+
+    // Playlist/album folders are /CloudMusics/<Provider>/<Playlist>/.
+    // These should be frozen automatically even when they are small.
+    function isCloudMusicsPlaylist(uri) {
+        const base = cloudMusicsBase()
+        let decoded = String(uri || '')
+        try { decoded = decodeURIComponent(decoded) } catch {}
+        decoded = '/' + decoded.replace(/^\/+|\/+$/g, '')
+        if (!decoded.startsWith(base + '/')) return false
+        return decoded.slice(base.length + 1).split('/').filter(Boolean).length >= 2
+    }
+
+    // CloudMusics may hide Bilibili .m4a entries. A frozen packet bypasses
+    // CloudMusics' own listing filter, so drop those operations while replaying.
+    function cloudMusicsHidesBilibiliAudio(uri) {
+        let decoded = String(uri || '')
+        try { decoded = decodeURIComponent(decoded) } catch {}
+        const base = cloudMusicsBase()
+        if (!decoded.startsWith(base + '/Bilibili-Music/')) return false
+        try {
+            const cfg = cloudMusicsConfig()
+            return !cfg || cfg.bilibili_hide_audio !== false
+        }
+        catch { return true }
+    }
+
+    function cloudMusicsHiddenBilibiliName(name) {
+        return /(已失效|失效视频|视频已失效|稿件已失效|稿件不存在|视频不存在|已删除|无法播放|仅自己可见|私有视频)/i.test(String(name || ''))
+    }
+
+    function withoutHiddenBilibiliAudio(ops, uri) {
+        if (!Array.isArray(ops) || !cloudMusicsHidesBilibiliAudio(uri)) return ops
+        return ops.filter(op => !(Array.isArray(op) && op[0] === '+'
+            && (cloudMusicsHiddenBilibiliName(op[1]?.n)
+                || /\.m4a$/i.test(String(op[1]?.n || '')))))
+    }
+
     function makeHideMatcher(pattern) {
         const escaped = String(pattern)
             .replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -607,7 +775,7 @@ exports.init = async api => {
                     entries.push(op[1])
             try { await overlayComments(uri, entries) }
             catch (e) { /* comments must not break the listing */ }
-            yield 'data: ' + JSON.stringify(ops) + '\n\n'
+            yield 'data: ' + JSON.stringify(withoutHiddenBilibiliAudio(ops, uri)) + '\n\n'
         }
         catch (e) {
             dbg('missing packet', dir, meta.gen, meta.chunks[0], String(e))
@@ -852,7 +1020,10 @@ exports.init = async api => {
             // this throws, and the caller falls back to HFS's native search
             const ops = JSON.parse(await fsp.readFile(path.join(dir, meta.gen, name), 'utf8'))
             for (const op of ops)
-                if (Array.isArray(op) && op[0] === '+' && op[1] && match(op[1]))
+                if (Array.isArray(op) && op[0] === '+' && op[1] && match(op[1])
+                    && !(cloudMusicsHidesBilibiliAudio(uri)
+                        && (cloudMusicsHiddenBilibiliName(op[1]?.n)
+                            || /\.m4a$/i.test(String(op[1]?.n || '')))))
                     out.push(op[1])
         }
         return out
@@ -878,6 +1049,11 @@ exports.init = async api => {
                 for (const op of ops)
                     if (Array.isArray(op) && op[0] === '+' && op[1] && match(op[1]))
                         hits.push(['+', op[1]])
+                if (cloudMusicsHidesBilibiliAudio(uri)) {
+                    for (let i = hits.length - 1; i >= 0; i--)
+                        if (cloudMusicsHiddenBilibiliName(hits[i][1]?.n)
+                            || /\.m4a$/i.test(String(hits[i][1]?.n || ''))) hits.splice(i, 1)
+                }
                 if (hits.length) {
                     try { await overlayComments(uri, hits.map(h => h[1])) }
                     catch (e) { /* comments must not break the search */ }
@@ -929,6 +1105,8 @@ exports.init = async api => {
         }
         const rec = index.folders[uri]
         const forced = isForced(uri) || Boolean(rec && rec.forced)
+        // Never auto-freeze CloudMusics: later localized covers must be visible.
+        if (isCloudMusicsUri(uri) && !forced) return
         if (clean.length <= threshold() && !forced) {
             // Do not delete the existing frozen copy just because one capture
             // looked small (permissions, a search page, or a transient error).
@@ -1271,7 +1449,11 @@ exports.init = async api => {
                         if (list) {
                             try { await overlayComments(uri, list) }
                             catch (e) { /* comments must not break the listing */ }
-                            ctx.body = { ...propsFor(meta, account), list }
+                            const visible = cloudMusicsHidesBilibiliAudio(uri)
+                                ? list.filter(entry => !cloudMusicsHiddenBilibiliName(entry?.n)
+                                    && !/\.m4a$/i.test(String(entry?.n || '')))
+                                : list
+                            ctx.body = { ...propsFor(meta, account), list: visible }
                             return
                         }
                     }
@@ -1609,8 +1791,9 @@ exports.init = async api => {
         const uri = normalizeUri(params && params.uri)
         const rec = index.folders[uri]
         const meta = rec && await readMeta(rec.dir)
-        const account = userOf(ctx)
-        if (!meta || !meta.accounts || !meta.accounts[account])
+        // Unfreezing only removes the local snapshot; no listing is exposed.
+        // Allow it even after the recorded HFS account changed.
+        if (!meta)
             return { error: 'forbidden' }
         await markStopped(uri)
         // Unfreezing discards the old snapshot: the next Freeze List must rebuild.
@@ -1625,8 +1808,7 @@ exports.init = async api => {
         const uri = normalizeUri(params && params.uri)
         const rec = index.folders[uri]
         const meta = rec && await readMeta(rec.dir)
-        const account = userOf(ctx)
-        if (!meta || !meta.accounts || !meta.accounts[account])
+        if (!meta)
             return { error: 'forbidden' }
         await clearStopped(uri)
         return { ok: true, stopped: false }

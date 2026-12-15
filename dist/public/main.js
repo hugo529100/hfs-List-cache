@@ -24,6 +24,11 @@
         || typeof HFS.watchState !== 'function')
         return
 
+    // CloudMusics owns its virtual listings, paging, covers and cache. Running the
+    // List-cache frontend there adds polling/SSE state for no benefit and was the
+    // main source of the HFS heap growth during rapid folder navigation.
+
+
     const state = HFS.state
     const originalPageSize = state.page_size
     const BIG_PAGE = 1_000_000_000 // let HFS render the loaded packets as a single page
@@ -37,6 +42,8 @@
     let frozenFolderSet = new Set()
     let frozenFolderUri = ''
     let frozenMarkSeq = 0
+    let frozenMarkAnimated = false
+    let frozenMarkPath = ''
     const frozenIconObservers = new WeakMap()
 
     function syncFrozenIconSize(wrap) {
@@ -70,6 +77,11 @@
     }
 
     function paintFrozenFolderMarks() {
+        if (location.pathname !== frozenMarkPath) {
+            frozenMarkPath = location.pathname
+            frozenMarkAnimated = false
+            document.body.classList.remove('lc-frozen-marks-ready')
+        }
         const set = frozenFolderSet
         const base = sessionKey(frozenFolderUri || location.pathname)
         for (const li of document.querySelectorAll('ul.dir > li.folder')) {
@@ -86,6 +98,10 @@
             const iconWrap = icon && icon.parentElement
             if (!iconWrap || !nameEl)
                 continue
+            // CloudMusics provider folders own this icon surface; do not add
+            // the frozen ❖ marker on top of their provider glyph.
+            if (iconWrap.classList.contains('cm-provider-brand'))
+                continue
             let path = ''
             try { path = decodedPath(new URL(a.href, location.origin).pathname) }
             catch (e) { continue }
@@ -95,6 +111,15 @@
             if (frozen) {
                 syncFrozenIconSize(iconWrap)
                 watchFrozenIconSize(iconWrap)
+                if (!frozenMarkAnimated) {
+                    frozenMarkAnimated = true
+                    // Allow the initial mark to fade in once, then make later
+                    // list repaints show the badge instantly.
+                    const atPath = frozenMarkPath
+                    setTimeout(() => {
+                        if (frozenMarkPath === atPath) document.body.classList.add('lc-frozen-marks-ready')
+                    }, 900)
+                }
             }
             else {
                 unwatchFrozenIconSize(iconWrap)
@@ -1668,6 +1693,7 @@
     }
 
     function watchPendingTarget(uri, my) {
+        if (/^\/CloudMusics(?:[/]|$)/.test(location.pathname)) return
         if (pendingFreezeTimer)
             return
         const started = Date.now()
@@ -1694,6 +1720,7 @@
     }
 
     function watchBuildThenReload(uri, my) {
+        if (/^\/CloudMusics(?:[/]|$)/.test(location.pathname)) return
         if (buildWatchTimers.has(uri))
             return
         const started = Date.now()
@@ -2327,6 +2354,9 @@
 
     function isFrozenMutationRequest(url, method, body) {
         if (!info || !info.frozen)
+            return false
+        // Allowed inside a frozen folder: comments, copy, paste and move-in.
+        if (/\/~\/api\/(?:comment|copy_files|paste|_clipSync_paste)(?:$|[?#])/i.test(url))
             return false
         if (/\/~\/api\/delete(?:$|[?#])/i.test(url))
             return true

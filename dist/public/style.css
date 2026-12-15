@@ -246,6 +246,19 @@ body.lc-frozen #lc-stats {
     white-space: nowrap;
 }
 
+body:not(.lc-frozen-marks-ready) .lc-frozen-icon::after {
+    opacity: 0;
+    animation: lc-frozen-mark-in .55s ease forwards;
+}
+
+body.lc-frozen-marks-ready .lc-frozen-icon::after {
+    opacity: .35;
+}
+
+@keyframes lc-frozen-mark-in {
+    to { opacity: .35; }
+}
+
 body.lc-frozen ul.dir > li.lc-deleted-entry {
     opacity: .2 !important;
     filter: grayscale(.15);
