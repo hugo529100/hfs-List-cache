@@ -35,6 +35,7 @@
     const NEAR_PX = 600
 
     let info = null
+    let frozenProps = {}
     let pageUri = ''
     let pageStopped = false
     let localEntries = null // complete frozen listing
@@ -1619,10 +1620,11 @@
             return
         }
         localEntries = toEntries(res.entries, false)
+        frozenProps = res.props || {}
         try {
             // HFS reads state.props when building the file/folder menu; without this the
             // Comment/upload actions disappear even though meta.accounts says can_comment.
-            HFS.state.props = res.props || {}
+            HFS.state.props = { ...frozenProps }
         }
         catch (e) { /* older HFS state */ }
         prepareShootingEntries()
@@ -2368,111 +2370,9 @@
         catch (e) { return String(url).startsWith(base) }
     }
 
-    let lastFrozenBlockToast = 0
-
-    function frozenMutationBlockedToast(message) {
-        const now = Date.now()
-        if (now - lastFrozenBlockToast < 700)
-            return
-        lastFrozenBlockToast = now
-        try {
-            HFS.toast?.(message || 'Delete and move are disabled while the list is frozen. Run Unfreeze List first.', 'warning')
-        }
-        catch (e) { /* older HFS */ }
-    }
-
-    function parseRequestBody(body) {
-        if (typeof body !== 'string')
-            return null
-        try { return JSON.parse(body) }
-        catch (e) { return null }
-    }
-
-    function requestDestination(body) {
-        const obj = parseRequestBody(body)
-        return String(obj && (obj.uri_to || obj.to) || '')
-    }
-
-    function requestSources(body) {
-        const obj = parseRequestBody(body)
-        const raw = obj && (obj.uri_from || obj.from)
-        if (Array.isArray(raw))
-            return raw.map(String)
-        if (typeof raw === 'string' && raw)
-            return [raw]
-        return []
-    }
-
-    function isFrozenMutationRequest(url, method, body) {
-        if (!info || !info.frozen)
-            return false
-        // Allowed inside a frozen folder: comments, copy, paste and move-in.
-        if (/\/~\/api\/(?:comment|copy_files|paste|_clipSync_paste)(?:$|[?#])/i.test(url))
-            return false
-        if (/\/~\/api\/delete(?:$|[?#])/i.test(url))
-            return true
-        if (/\/~\/api\/move_files(?:$|[?#])/i.test(url)) {
-            // Moving a file INTO the frozen folder is a paste; allow it.
-            // Moving files OUT of the frozen folder is still a cut/move.
-            if (canonUri(requestDestination(body)) === canonUri(currentUri)) {
-                const sources = requestSources(body)
-                if (sources.length
-                    && !sources.some(src => canonUri(src) === canonUri(currentUri)))
-                    return false
-            }
-            return true
-        }
-        if ((method === 'DELETE' || method === 'POST')
-            && !/\/~\/api\//.test(url)
-            && isInFrozenFolder(url, currentUri))
-            return true
-        return false
-    }
-
-    function frozenMutationResponse(message) {
-        try {
-            return new Response(JSON.stringify({
-                error: message || 'frozen-list is read-only for delete/move'
-            }), {
-                status: 403,
-                headers: { 'content-type': 'application/json' }
-            })
-        }
-        catch (e) {
-            return Promise.reject(new Error(message || 'frozen-list is read-only for delete/move'))
-        }
-    }
-
-    document.addEventListener('click', ev => {
-        if (!info || !info.frozen)
-            return
-        const target = ev.target
-        const item = target && target.closest && target.closest(
-            '#menu-entry-delete,#menu-entry-cut,#menu-entry-move,#menu-entry-trash')
-        if (!item)
-            return
-        ev.preventDefault()
-        ev.stopPropagation()
-        ev.stopImmediatePropagation()
-        frozenMutationBlockedToast()
-    }, true)
-
     if (typeof window.fetch === 'function') {
         const nativeFetch = window.fetch
         window.fetch = function (...args) {
-            try {
-                const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url
-                const init = args[1] || {}
-                const method = String(init.method || (args[0] && args[0].method) || 'GET').toUpperCase()
-                if (url && isFrozenMutationRequest(url, method, init.body)) {
-                    frozenMutationBlockedToast()
-                    const blocked = frozenMutationResponse('frozen-list is read-only for delete/move')
-                    if (blocked && typeof blocked.then === 'function')
-                        return blocked
-                    return Promise.resolve(blocked)
-                }
-            }
-            catch (e) { /* never block unrelated requests */ }
             const promise = nativeFetch.apply(this, args)
             try {
                 const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url
@@ -2488,8 +2388,16 @@
                     }
                     if (uri) {
                         promise.then(res => {
-                            if (res && res.ok)
+                            if (res && res.ok) {
+                                // HFS's own comment callback looks up the entry in state.list
+                                // and sets entry.comment; keep the full frozen list in place
+                                // before its callback runs or find() returns undefined.
+                                if (wasFrozen && atUri === currentUri) {
+                                    restoreLocalFull()
+                                    restoreFrozenProps()
+                                }
                                 setTimeout(() => refreshAfterComment(uri, atUri), 250)
+                            }
                         }).catch(() => {})
                     }
                 }
@@ -2519,6 +2427,10 @@
                                 removeSessionTargets(targets)
                         }
                         markFrozenDirty(atUri, true)
+                        restoreLocalFull()
+                        restoreFrozenProps()
+                        setTimeout(restoreFrozenProps, 50)
+                        setTimeout(restoreFrozenProps, 500)
                     }).catch(() => {})
                 }
                 // HFS deletes a single entry with DELETE (or POST) to the entry URI itself.
@@ -2528,6 +2440,9 @@
                         if (res && res.ok && atUri === currentUri) {
                             removeSessionTargets([targetPath(url)])
                             markFrozenDirty(atUri, true)
+                            restoreLocalFull()
+                            setTimeout(restoreFrozenProps, 50)
+                            setTimeout(restoreFrozenProps, 500)
                         }
                     }).catch(() => {})
                 }
@@ -2581,6 +2496,13 @@
     }
 
     // keep the sticker and page bar in place across HFS re-renders
+    function restoreFrozenProps() {
+        if (!info)
+            return
+        try { HFS.state.props = { ...frozenProps } }
+        catch (e) { /* ignore */ }
+    }
+
     function scheduleRefresh() {
         if (refreshScheduled || !info)
             return
@@ -2589,6 +2511,7 @@
             refreshScheduled = false
             if (!info)
                 return
+            restoreFrozenProps()
             ensureSticker()
             enhanceSearchDialog()
             syncHeaderHeight()
