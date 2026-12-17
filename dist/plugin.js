@@ -1,4 +1,4 @@
-// List-cache 10.6
+// List-cache 10.7
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -17,8 +17,10 @@
 // Hide-file's rules are applied at the same time, with their own signature, because that
 // plugin is frontend-only and a frozen list would otherwise bypass it.
 //
-// Ordering is forced to name (folders first): the frozen pages are written in that order,
-// and the web UI is kept on that order too, so the sort controls do nothing.
+// The frozen pages are stored in stable name order. The web UI sorts the complete
+// listing in the browser, including Tiles-plus's Shooting time sort when that plugin
+// exposes HFS.short.shooting. Older snapshots without the extra shot fields are still
+// handled by that helper's filename/mtime fallback.
 //
 // The frozen copy is just the file list that HFS already produced: who may open a folder
 // is still decided by HFS. A listing is replayed only for an account that HFS has already
@@ -52,7 +54,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 10.6
+exports.version = 10.7
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"

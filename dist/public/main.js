@@ -1,4 +1,4 @@
-/* List-cache 3.5 — native HFS search and filter, backed by the frozen packets.
+/* List-cache 10.7 — native HFS search and filter, backed by the frozen packets.
  *
  * The listing is served one packet at a time. Normal browsing is lazy: the page bar
  * loads the clicked packet, scrolling near the bottom appends the next one, and
@@ -38,6 +38,7 @@
     let pageUri = ''
     let pageStopped = false
     let localEntries = null // complete frozen listing
+    let localPreparedEntries = null // localEntries already given to Tiles-plus's shooting helper
     const deletedByFolder = new Map() // uri -> Set(decoded full paths) for this page session
     let frozenFolderSet = new Set()
     let frozenFolderUri = ''
@@ -296,8 +297,32 @@
     }
 
     function dateValue(value) {
+        if (typeof value === 'number')
+            return Number.isFinite(value) ? value : 0
         const t = value instanceof Date ? value.getTime() : Date.parse(value)
         return Number.isFinite(t) ? t : 0
+    }
+
+    function shootingSortApi() {
+        try {
+            const api = HFS.short && HFS.short.shooting
+            return api && typeof api.compare === 'function' ? api : null
+        }
+        catch { return null }
+    }
+
+    function prepareShootingEntries() {
+        if (!localEntries || localPreparedEntries === localEntries)
+            return
+        try {
+            const api = HFS.short && HFS.short.shooting
+            if (!api || typeof api.prepare !== 'function')
+                return
+            api.prepare(localEntries)
+            localPreparedEntries = localEntries
+            clearLocalOrders()
+        }
+        catch {}
     }
 
     function compareLocal(a, b, mode) {
@@ -306,6 +331,12 @@
             return bo - ao
         if (mode === 'fixed' && typeof HFS.emit === 'function') {
             const custom = HFS.emit('sortCompare', { a, b }).find(Boolean)
+            if (custom)
+                return custom
+        }
+        const shootingApi = mode !== 'fixed' && state.sort_by === 'shooting' ? shootingSortApi() : null
+        if (shootingApi) {
+            const custom = shootingApi.compare(a, b)
             if (custom)
                 return custom
         }
@@ -325,6 +356,11 @@
                 r = dateValue(a.m) - dateValue(b.m)
             else if (by === 'creation')
                 r = dateValue(a.c) - dateValue(b.c)
+            else if (by === 'shooting' && !shootingApi) {
+                const ta = a.shot !== undefined && a.shot !== null ? a.shot : (a.m || a.c)
+                const tb = b.shot !== undefined && b.shot !== null ? b.shot : (b.m || b.c)
+                r = dateValue(ta) - dateValue(tb)
+            }
         }
         if (!r && state.sort_numerics)
             r = numericCollator.compare(a.n, b.n)
@@ -346,6 +382,8 @@
     const localPureOrders = new Map()
 
     function localPureOrder() {
+        if (state.sort_by === 'shooting')
+            prepareShootingEntries()
         const key = [state.sort_by, !!state.invert_order, !!state.folders_first, !!state.sort_numerics].join('|')
         let list = localPureOrders.get(key)
         if (!list) {
@@ -1156,6 +1194,12 @@
         if (!Array.isArray(entries) || entries.length < 2 || typeof HFS.emit !== 'function')
             return entries
         try {
+            if (state.sort_by === 'shooting') {
+                const api = shootingSortApi()
+                const prepare = HFS.short && HFS.short.shooting && HFS.short.shooting.prepare
+                if (api && typeof prepare === 'function')
+                    prepare(entries)
+            }
             return entries.sort((a, b) => {
                 const custom = HFS.emit('sortCompare', { a, b }).find(Boolean)
                 return custom || 0
@@ -1575,6 +1619,7 @@
             return
         }
         localEntries = toEntries(res.entries, false)
+        prepareShootingEntries()
         clearLocalOrders()
         info.count = localEntries.length
         info.bytes = Number(res.bytes) || info.bytes
