@@ -1619,6 +1619,12 @@
             return
         }
         localEntries = toEntries(res.entries, false)
+        try {
+            // HFS reads state.props when building the file/folder menu; without this the
+            // Comment/upload actions disappear even though meta.accounts says can_comment.
+            HFS.state.props = res.props || {}
+        }
+        catch (e) { /* older HFS state */ }
         prepareShootingEntries()
         clearLocalOrders()
         info.count = localEntries.length

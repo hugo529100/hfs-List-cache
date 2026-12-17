@@ -1,4 +1,4 @@
-// List-cache 10.7
+// List-cache 10.8
 // Keeps a frozen copy of the listing of very big folders in the plugin storage, and
 // serves it page by page ("lazy"): opening the folder only loads the first page.
 // The page bar loads exactly the clicked packet; scrolling near the bottom appends the
@@ -54,7 +54,7 @@
 // packets are written and counted; meta.json is written last. A partial build is never
 // referenced.
 
-exports.version = 10.7
+exports.version = 10.8
 exports.description = "Freezes listings of very big folders and serves them page by page, lazily. The first visit starts building the frozen list; the next visit opens instantly."
 exports.apiRequired = 12.3
 exports.repo = "hugo529100/hfs-List-cache"
@@ -1611,8 +1611,10 @@ exports.init = async api => {
             catch (e) { /* comments must not break the listing */ }
             return {
                 count: meta.count,
+                bytes: meta.bytes || 0,
                 pages: meta.chunks.length,
                 pageSize: meta.pageSize,
+                props: propsFor(meta, account),
                 entries
             }
         }
@@ -1693,9 +1695,23 @@ exports.init = async api => {
         }
         const rec = index.folders[uri]
         const previous = rec && await readMeta(rec.dir)
-        const props = previous && previous.accounts
-            && previous.accounts[account] && previous.accounts[account].props
-        await considerSave(uri, account, list, props || {})
+        const props = { ...((previous && previous.accounts
+            && previous.accounts[account] && previous.accounts[account].props) || {}) }
+        // A direct build has no HFS listing props. Admins must still get Comment
+        // (and the other normal admin actions) on every file in the frozen folder.
+        try {
+            const accounts = api.getHfsConfig('accounts') || {}
+            if (accounts[account] && accounts[account].admin) {
+                props.can_archive = true
+                props.can_upload = true
+                props.can_delete = true
+                props.can_delete_children = true
+                props.can_overwrite = true
+                props.can_comment = true
+            }
+        }
+        catch { /* keep the props we already had */ }
+        await considerSave(uri, account, list, props)
     }
 
     async function lc_build_now(params, ctx) {
