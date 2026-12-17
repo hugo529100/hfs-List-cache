@@ -211,6 +211,25 @@ body.lc-frozen #lc-stats {
     z-index: 2;
 }
 
+/* HFS 3.5 / transfer panels: CrossOver and SafeMove add a .sm-panel inside the
+ * header. Keep the frozen-record sticker in normal flow above that panel so the
+ * two never paint over each other. */
+body.lc-frozen header:has(.sm-panel) {
+    padding-bottom: .35em;
+}
+
+body.lc-frozen header:has(.sm-panel) #lc-stats {
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    width: auto;
+    clear: both;
+    margin-top: .25em;
+    padding-bottom: 0;
+    z-index: auto;
+}
+
 /* Deleted/cut entries stay in the frozen list but are dimmed until a rebuild. */
 /* Use the requested text snowflake icon for every Frolist menu action. */
 #menu-entry-lc-frolist .font-icon::before,
